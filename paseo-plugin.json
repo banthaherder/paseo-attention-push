@@ -1,0 +1,9 @@
+{
+  "id": "paseo-attention-push",
+  "name": "Attention Push",
+  "description": "Pushes agent permission waits, turn results, archives, and periodic snapshots to an HTTP endpoint.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}

@@ -1,0 +1,31 @@
+OVERVIEW.md
+  s_a56db068cf6fae::t_93f189d94c6fa6 13
+README.md
+  s_a56db068cf6fae::t_cbedb978c6d134 17
+server/core.test.ts
+  s_a56db068cf6fae::t_bc7d87d3cd1479 12,374-376,378-382,384,386-387,389,392,394-395,397-399
+server/queue.ts
+  s_a56db068cf6fae::t_c78330cb34e80e 35-38,50,73-77
+server/service.test.ts
+  s_a56db068cf6fae::t_74a8e605e2969f 566,569-571,577,580-587,590-593,595-620,622-625
+server/service.ts
+  s_a56db068cf6fae::t_81fc97ebf93750 22,642-650,662-664,676-678,1022-1023
+server/store.ts
+  s_a56db068cf6fae::t_000dfcfad293d4 178,180,196,198,201
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5a88b7087a96dbd44bbcda7361cdade6b69ce7cc",
+  "prompts": {},
+  "sessions": {
+    "s_a56db068cf6fae": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_a56db068cf6fae",
+        "model": "unknown"
+      },
+      "human_author": "banthaherder <25264303+banthaherder@users.noreply.github.com>"
+    }
+  }
+}

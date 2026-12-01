@@ -37,7 +37,7 @@ import {
   type PermissionSummaryInput,
   type SanitizedPermissionDetail,
 } from "./redaction.ts";
-import { configuredLanes, matchRoute } from "./routes.ts";
+import { configuredLanes, matchRoute, outboundCwd } from "./routes.ts";
 import { readLaneToken, tokenFilePath, type Store } from "./store.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -644,6 +644,13 @@ export class AttentionPushService {
    * snapshot brings the current state. Limiting snapshots here, at the source, means the queue never has to drop one,
    * so the receiver always sees every snapshot the plugin made.
    */
+  /** The agent reference an event carries: the folder per the `agentCwd` setting (state inside the plugin keeps the full path). */
+  private outboundAgent(agent: EventAgentRef): EventAgentRef {
+    const { cwd, ...rest } = agent;
+    const sent = outboundCwd(cwd, this.settings.agentCwd, this.settings.routes);
+    return sent === undefined ? rest : { ...rest, cwd: sent };
+  }
+
   private skipPeriodicSnapshot(reason: string, lane: string): boolean {
     return reason === "periodic" && this.laneState(lane).disconnected && hasUnsentSnapshot(this.store.state.queue, lane);
   }
@@ -904,7 +911,7 @@ export class AttentionPushService {
       ...(input.scope?.key ? { key: input.scope.key } : {}),
       ...(input.scope?.dispatch ? { dispatch: input.scope.dispatch } : {}),
       ...(input.scope?.hubExecution ? { hubExecution: input.scope.hubExecution } : {}),
-      ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.agent ? { agent: this.outboundAgent(input.agent) } : {}),
       data: input.data,
     };
 

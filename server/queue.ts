@@ -3,7 +3,8 @@ import type { AttentionEventKind, RetrySettings } from "../shared/settings.ts";
 export interface EventAgentRef {
   id: string;
   workspaceId: string | null;
-  cwd: string;
+  /** Absent when the `agentCwd` setting is `none` (or `relative` without a matching route). */
+  cwd?: string;
 }
 
 export interface AttentionEnvelope {

@@ -19,7 +19,7 @@ import {
   type AttentionEnvelope,
 } from "./queue.ts";
 import { redactText, summarizePermission } from "./redaction.ts";
-import { configuredLanes, matchRoute } from "./routes.ts";
+import { configuredLanes, matchRoute, outboundCwd } from "./routes.ts";
 import { readLaneToken, Store, tokenFilePath } from "./store.ts";
 
 function makeEnvelope(seq: number, overrides: Partial<AttentionEnvelope> = {}): AttentionEnvelope {
@@ -144,6 +144,27 @@ describe("route matching", () => {
     assert.equal(matchRoute("/Users/example/work/acme", routes, home)?.lane, "acme");
     assert.equal(matchRoute("/Users/example/work/acme/repo-a", routes, home)?.lane, "acme");
     assert.equal(matchRoute("/Users/example/work/acme-other", routes, home), null);
+  });
+
+  it("sends the agent folder per the agentCwd setting", () => {
+    const home = "/Users/example";
+    const worktree = "/Users/example/work/acme/.worktrees/ACME-1/api";
+    assert.equal(outboundCwd(worktree, "full", routes, home), worktree);
+    assert.equal(outboundCwd(worktree, "relative", routes, home), ".worktrees/ACME-1/api");
+    assert.equal(outboundCwd("/Users/example/work/acme", "relative", routes, home), ".");
+    assert.equal(outboundCwd("/Users/example/work/acme/", "relative", routes, home), ".");
+    // The longest route wins, so the relative path starts below the most specific prefix.
+    assert.equal(outboundCwd("/srv/clients/acme/sub/repo", "relative", routes, home), "repo");
+    // `relative` never falls back to the full path: no route, no folder.
+    assert.equal(outboundCwd("/srv/other/repo", "relative", routes, home), undefined);
+    assert.equal(outboundCwd(worktree, "none", routes, home), undefined);
+    assert.equal(outboundCwd("", "full", routes, home), undefined);
+    assert.equal(outboundCwd("/a/b", "relative", [{ cwdPrefix: "/", lane: "all" }], home), "a/b");
+  });
+
+  it("defaults agentCwd to full and rejects unknown values", () => {
+    assert.equal(AttentionPushSettingsSchema.parse({}).agentCwd, "full");
+    assert.equal(AttentionPushSettingsSchema.safeParse({ agentCwd: "partial" }).success, false);
   });
 
   it("selects the longest matching prefix", () => {

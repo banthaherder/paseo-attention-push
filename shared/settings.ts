@@ -16,6 +16,10 @@ export const EVENT_KINDS = [
 
 export type AttentionEventKind = (typeof EVENT_KINDS)[number];
 
+/** How much of an agent's folder each event carries: the full path, the path inside its route, or nothing. */
+export const AGENT_CWD_MODES = ["full", "relative", "none"] as const;
+export type AgentCwdMode = (typeof AGENT_CWD_MODES)[number];
+
 function isValidRegex(pattern: string): boolean {
   try {
     new RegExp(pattern, "m");
@@ -123,6 +127,7 @@ export const AttentionPushSettingsSchema = z
     routes: z.array(RouteSchema).max(100).default([]),
     hubAgentsOnly: z.boolean().default(true),
     includeBackground: z.boolean().default(false),
+    agentCwd: z.enum(AGENT_CWD_MODES).default("full"),
     correlation: CorrelationSchema.default(DEFAULT_CORRELATION),
     events: EventsSettingsSchema.default(DEFAULT_EVENTS),
     summaryMaxChars: z.number().int().min(20).max(1000).default(160),

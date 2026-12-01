@@ -75,6 +75,7 @@ No runtime packages need installation. Paseo provides `@getpaseo/plugin` and `zo
 | `routes` | `[]` | List of `{ cwdPrefix, lane }` route entries. |
 | `hubAgentsOnly` | `true` | Requires both a Hub execution header and a ticket header match. |
 | `includeBackground` | `false` | Includes background helper agents inside matched routes. |
+| `agentCwd` | `full` | Sets the agent folder in each event: `full` (the full path), `relative` (the path inside the matched route, for example `.worktrees/ACME-42/api`), or `none` (no folder). |
 | `correlation.ticket` | `^Ticket: (\S+)$` | Multiline regex with capture group 1 for `key`. |
 | `correlation.dispatch` | `^Dispatch: (\S+)$` | Multiline regex with capture group 1 for `dispatch`. |
 | `events` | all `true` | Enables or disables each of the 6 event kinds. |

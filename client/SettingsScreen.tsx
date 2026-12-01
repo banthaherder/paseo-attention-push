@@ -7,18 +7,27 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { getStatusRpc, sendSnapshotRpc, type PluginStatus } from "../shared/contracts.ts";
 import {
+  AGENT_CWD_MODES,
   ATTENTION_PUSH_SETTINGS,
   EVENT_KINDS,
   RouteSchema,
+  type AgentCwdMode,
   type AttentionEventKind,
   type AttentionPushSettings,
   type PushRoute,
 } from "../shared/settings.ts";
+
+const AGENT_CWD_LABELS: Record<AgentCwdMode, string> = {
+  full: "Full path",
+  relative: "Path inside the route",
+  none: "No folder",
+};
 
 const EVENT_LABELS: Record<AttentionEventKind, string> = {
   "permission.requested": "Permission requested",
@@ -238,6 +247,14 @@ export function AttentionPushSettingsScreen() {
             onValueChange={(includeBackground) =>
               void saveNext({ ...values, includeBackground }, "Updated background filter")
             }
+          />
+          <SettingsSelect<AgentCwdMode>
+            label="Agent folder in events"
+            hint="Full path, the path inside the matched route, or no folder."
+            value={values.agentCwd}
+            options={AGENT_CWD_MODES.map((mode) => ({ label: AGENT_CWD_LABELS[mode], value: mode }))}
+            disabled={saving}
+            onValueChange={(agentCwd) => void saveNext({ ...values, agentCwd }, "Updated agent folder setting")}
           />
           <SettingsInput
             label="Ticket header regex"

@@ -625,6 +625,44 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
     }
   });
 
+  it("applies the agentCwd setting to every event it sends", async () => {
+    for (const [mode, expected] of [
+      ["full", "/work/acme/.worktrees/ACME-1/api"],
+      ["relative", ".worktrees/ACME-1/api"],
+      ["none", undefined],
+    ] as const) {
+      const dir = await mkdtemp(join(tmpdir(), "paseo-svc-cwd-"));
+      const store = await Store.open(dir);
+      const service = new AttentionPushService(
+        store,
+        makeSettingsHandle({ hubAgentsOnly: false, agentCwd: mode }),
+        {
+          startupDelayMs: 60_000,
+          backoffMs: () => 60_000,
+          readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
+          postBatch: async () => ({ ok: false, retryable: true, status: 503, error: "hold the queue" }),
+        },
+      );
+      try {
+        service.start();
+        await service.getStatus();
+        await service.onPermissionBefore(
+          makeAgent("agent-1", "/work/acme/.worktrees/ACME-1/api"),
+          { id: "req-1", name: "Bash", kind: "tool", input: { description: "Run checks" } },
+          makeFakePaseo({}),
+        );
+        const event = store.state.queue.find((e) => e.kind === "permission.requested");
+        assert.ok(event?.agent, `mode ${mode}: no agent on the event`);
+        assert.equal(event.agent.id, "agent-1");
+        assert.equal(event.agent.cwd, expected, `mode ${mode}`);
+        assert.equal("cwd" in event.agent, expected !== undefined, `mode ${mode}: cwd key present`);
+      } finally {
+        await service.stop();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("item 10: drops disposed PaseoApi, falls back to CLI, and re-attaches fresh PaseoApi", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-svc-10-"));
     const store = await Store.open(dir);

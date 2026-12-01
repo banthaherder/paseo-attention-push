@@ -1,0 +1,32 @@
+OVERVIEW.md
+  h_1c689fd747e960 38
+README.md
+  h_1c689fd747e960 131
+server/core.test.ts
+  h_1c689fd747e960 9,257-352,397-451,520-568
+server/correlation.ts
+  h_1c689fd747e960 2,15,36-37,39,82
+server/paseo-cli.ts
+  h_1c689fd747e960 5-10,80,88-91,94,96,104-106,114-115,118-119,132-140
+server/queue.ts
+  h_1c689fd747e960 35-87,89-100,106-209,212-215,217-219,222
+server/redaction.ts
+  h_1c689fd747e960 1-2,19-37,82-153,159-160,166-167,169-170,177-197
+server/service.test.ts
+  h_1c689fd747e960 2,350,352-377,395-397,399,405-406,408-422,424-455,642-775
+server/service.ts
+  h_1c689fd747e960 27-38,96,130-134,136-143,395,407-410,438-439,460-461,466-467,750-754,797-800,807,854-857,864
+server/store.ts
+  h_1c689fd747e960 112-113,170,185,204,219,233,245,264,284,290,296,299-300,302-305,316
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f63a014e82a0b129ee5cd362aca3962694289a0e",
+  "prompts": {},
+  "humans": {
+    "h_1c689fd747e960": {
+      "author": "Dawson Mortenson <dawson.mortenson@gmail.com>"
+    }
+  }
+}

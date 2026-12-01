@@ -1,0 +1,19 @@
+LICENSE
+  s_a7e36a5358ead3::t_6493d08acaf206 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3f3447f51f2e1e894bb37243150351629fd3becc",
+  "prompts": {},
+  "sessions": {
+    "s_a7e36a5358ead3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_a7e36a5358ead3",
+        "model": "unknown"
+      },
+      "human_author": "banthaherder <25264303+banthaherder@users.noreply.github.com>"
+    }
+  }
+}

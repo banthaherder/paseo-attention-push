@@ -1,0 +1,16 @@
+OVERVIEW.md
+  h_1c689fd747e960 9-10,13,19-23,36,38,40
+README.md
+  h_1c689fd747e960 9-10,13,20-25,29,40,46,72-73,101,118,129,131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "79fd0ca38158ee7ff8a94554b8fd84e30ba605a2",
+  "prompts": {},
+  "humans": {
+    "h_1c689fd747e960": {
+      "author": "Dawson Mortenson <dawson.mortenson@gmail.com>"
+    }
+  }
+}

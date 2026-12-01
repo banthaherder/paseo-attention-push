@@ -9,7 +9,7 @@ import { buildIngestUrl, postEventsBatch } from "./http.ts";
 import { parseAgentInspectJson } from "./paseo-cli.ts";
 import {
   backoffDelayMs,
-  coalesceLaneSnapshots,
+  hasUnsentSnapshot,
   MAX_BACKOFF_MS,
   MAX_BATCH_SIZE,
   MIN_BACKOFF_MS,
@@ -371,82 +371,32 @@ describe("queue ordering, snapshot coalescing, batching, overflow, and backoff",
     assert.equal(selectLaneBatch(remaining, "beta").length, 6);
   });
 
-  it("keeps only the newest unsent snapshot per lane", () => {
+  it("never drops a snapshot except by age or queue size", () => {
+    const now = Date.parse("2026-12-01T12:00:00.000Z");
+    const at = new Date(now - 60_000).toISOString();
     const queue: AttentionEnvelope[] = [
-      makeEnvelope(1, { lane: "acme", kind: "snapshot", data: { agents: [] } }),
-      makeEnvelope(2, { lane: "acme", kind: "permission.requested" }),
-      makeEnvelope(3, { lane: "beta", kind: "snapshot", data: { agents: [] } }),
-      makeEnvelope(4, { lane: "acme", kind: "snapshot", data: { agents: [] } }),
-      makeEnvelope(5, { lane: "acme", kind: "permission.resolved" }),
-      makeEnvelope(6, { lane: "acme", kind: "snapshot", data: { agents: [] } }),
-      makeEnvelope(7, { lane: "beta", kind: "snapshot", data: { agents: [] } }),
+      makeEnvelope(1, { lane: "acme", kind: "snapshot", at, data: { agents: [] } }),
+      makeEnvelope(2, { lane: "acme", kind: "permission.requested", at }),
+      makeEnvelope(3, { lane: "acme", kind: "snapshot", at, data: { agents: [{ id: "a1", status: "idle", pending: [] }] } }),
+      makeEnvelope(4, { lane: "beta", kind: "snapshot", at, data: { agents: [] } }),
+      makeEnvelope(5, { lane: "acme", kind: "snapshot", at, data: { agents: [] } }),
     ];
-    const coalesced = coalesceLaneSnapshots(queue);
-    assert.equal(coalesced.dropped, 3);
+    const pruned = pruneQueue(queue, { maxAgeHours: 72, maxQueue: 1000 }, now);
     assert.deepEqual(
-      coalesced.queue.map((e) => [e.lane, e.seq, e.kind]),
-      [
-        ["acme", 2, "permission.requested"],
-        ["acme", 5, "permission.resolved"],
-        ["acme", 6, "snapshot"],
-        ["beta", 7, "snapshot"],
-      ],
+      pruned.queue.map((e) => e.seq),
+      [1, 2, 3, 4, 5],
     );
+    assert.equal(pruned.droppedExpired + pruned.droppedOverflow, 0);
   });
 
-  it("never drops an older partial snapshot whose agent was omitted from a newer snapshot after read failure", () => {
+  it("reports an unsent snapshot per lane", () => {
     const queue: AttentionEnvelope[] = [
-      makeEnvelope(10, {
-        lane: "acme",
-        kind: "snapshot",
-        data: { agents: [{ id: "agent-X", workspaceId: "wks_1", key: "ACME-1", status: "running", pending: [] }] },
-      }),
-      makeEnvelope(20, {
-        lane: "acme",
-        kind: "snapshot",
-        data: { agents: [] }, // agent-X failed to read and was omitted
-      }),
+      makeEnvelope(1, { lane: "acme", kind: "permission.requested" }),
+      makeEnvelope(2, { lane: "beta", kind: "snapshot", data: { agents: [] } }),
     ];
-    const coalesced = coalesceLaneSnapshots(queue);
-    assert.deepEqual(
-      coalesced.queue.map((e) => e.seq),
-      [10, 20],
-    );
-  });
-
-  it("collapses long floods of steady-state non-empty snapshots while preserving anchor and newest", () => {
-    const queue: AttentionEnvelope[] = [];
-    for (let i = 1; i <= 50; i += 1) {
-      queue.push(
-        makeEnvelope(i, {
-          at: new Date(Date.UTC(2026, 11, 1, 8, i, 0)).toISOString(),
-          lane: "acme",
-          kind: "snapshot",
-          data: {
-            agents: [
-              {
-                id: "agent-1",
-                workspaceId: "wks_1",
-                key: "ACME-1",
-                status: "running",
-                pending: ["req-1"],
-                pendingDetails: [{ requestId: "req-1", kind: "tool", tool: "Bash", summary: "Bash: Build" }],
-              },
-            ],
-          },
-        }),
-      );
-    }
-    const coalesced = coalesceLaneSnapshots(queue);
-    assert.equal(coalesced.dropped, 48);
-    assert.deepEqual(
-      coalesced.queue.map((e) => e.seq),
-      [1, 50],
-    );
-    // Coalescing is idempotent
-    const second = coalesceLaneSnapshots(coalesced.queue);
-    assert.equal(second.dropped, 0);
-    assert.deepEqual(second.queue, coalesced.queue);
+    assert.equal(hasUnsentSnapshot(queue, "acme"), false);
+    assert.equal(hasUnsentSnapshot(queue, "beta"), true);
+    assert.equal(hasUnsentSnapshot([], "acme"), false);
   });
 
   it("drops events older than 72 hours and trims above 1000 events", () => {

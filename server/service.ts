@@ -19,6 +19,7 @@ import { postEventsBatch } from "./http.ts";
 import { inspectAgentViaCli, listAgentsViaCli } from "./paseo-cli.ts";
 import {
   backoffDelayMs,
+  hasUnsentSnapshot,
   MAX_BATCH_SIZE,
   selectLaneBatch,
   type AttentionEnvelope,
@@ -638,6 +639,15 @@ export class AttentionPushService {
 
   // ---------------------------------------------------------------- snapshots
 
+  /**
+   * While a lane is offline and already holds an unsent snapshot, a periodic snapshot adds nothing: the reconnect
+   * snapshot brings the current state. Limiting snapshots here, at the source, means the queue never has to drop one,
+   * so the receiver always sees every snapshot the plugin made.
+   */
+  private skipPeriodicSnapshot(reason: string, lane: string): boolean {
+    return reason === "periodic" && this.laneState(lane).disconnected && hasUnsentSnapshot(this.store.state.queue, lane);
+  }
+
   async takeSnapshot(reason: string, onlyLane?: string): Promise<number> {
     if (this.stopped || this.store.isClosed) return 0;
 
@@ -649,7 +659,9 @@ export class AttentionPushService {
 
     if (this.settingsLoaded) {
       if (!this.isActive() || !this.settings.events.snapshot) return 0;
-      const lanesNow = onlyLane ? [onlyLane] : configuredLanes(this.settings.routes);
+      const lanesNow = (onlyLane ? [onlyLane] : configuredLanes(this.settings.routes)).filter(
+        (lane) => !this.skipPeriodicSnapshot(reason, lane),
+      );
       if (lanesNow.length === 0) return 0;
       reservedByLane = new Map(lanesNow.map((lane) => [lane, this.store.nextSeq()]));
     } else {
@@ -661,9 +673,9 @@ export class AttentionPushService {
 
     const targetLanes = reservedByLane
       ? [...reservedByLane.keys()]
-      : onlyLane
-        ? [onlyLane]
-        : configuredLanes(this.settings.routes);
+      : (onlyLane ? [onlyLane] : configuredLanes(this.settings.routes)).filter(
+          (lane) => !this.skipPeriodicSnapshot(reason, lane),
+        );
     if (targetLanes.length === 0) return 0;
     if (!reservedByLane) {
       reservedByLane = new Map(
@@ -1007,9 +1019,8 @@ export class AttentionPushService {
         st.batchLimit = MAX_BATCH_SIZE;
         st.lastDeliveryAt = this.nowIso();
         st.lastError = null;
-        if (wasDisconnected && !batch.some((e) => e.kind === "snapshot")) {
-          triggerReconnectSnapshot = true;
-        }
+        // Always: a snapshot in this batch can be older than the outage's last changes.
+        if (wasDisconnected) triggerReconnectSnapshot = true;
         return;
       }
 

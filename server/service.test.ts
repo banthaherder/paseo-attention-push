@@ -563,33 +563,66 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("item 9: coalesces repeated unsent snapshots for a lane during an outage", async () => {
+  it("item 9: no periodic snapshot while a lane is offline with an unsent one, a reconnect snapshot, nothing dropped", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-svc-9-"));
     const store = await Store.open(dir);
+    let online = false;
+    let failures = 0;
+    const sent: AttentionEnvelope[] = [];
     const service = new AttentionPushService(
       store,
       makeSettingsHandle({ hubAgentsOnly: false }),
       {
         startupDelayMs: 60_000,
-        backoffMs: () => 60_000,
+        backoffMs: () => 10,
         readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
         listAgentsCli: async () => [],
-        postBatch: async () => ({ ok: false, retryable: true, status: 503, error: "down" }),
+        postBatch: async (input) => {
+          if (!online) {
+            failures += 1;
+            return { ok: false, retryable: true, status: 503, error: "down" };
+          }
+          sent.push(...input.events);
+          return { ok: true, accepted: input.events.length, duplicate: 0 };
+        },
       },
     );
-    service.start();
-    await service.getStatus();
+    // try/finally: a failed assertion must still stop the service, or its retry timer keeps the test run alive.
+    try {
+      service.start();
+      await service.getStatus();
 
-    await service.takeSnapshot("periodic-1");
-    await service.takeSnapshot("periodic-2");
-    await service.takeSnapshot("periodic-3");
+      // The lane goes offline with one unsent snapshot.
+      await service.takeSnapshot("start");
+      await waitFor(() => failures >= 1);
+      await new Promise((r) => setTimeout(r, 20));
+      const snapshots = () => store.state.queue.filter((e) => e.kind === "snapshot");
+      assert.equal(snapshots().length, 1);
 
-    const snapshotsInQueue = store.state.queue.filter((e) => e.kind === "snapshot");
-    assert.equal(snapshotsInQueue.length, 1);
-    assert.equal(snapshotsInQueue[0]?.seq, 3);
+      // Periodic snapshots add nothing while the lane is offline and one is already waiting.
+      assert.equal(await service.takeSnapshot("periodic"), 0);
+      assert.equal(await service.takeSnapshot("periodic"), 0);
+      assert.equal(snapshots().length, 1);
 
-    await service.stop();
-    await rm(dir, { recursive: true, force: true });
+      // Any other snapshot (start after a reload, an explicit request) is still made, and the queue keeps both.
+      assert.equal(await service.takeSnapshot("start"), 1);
+      assert.equal(snapshots().length, 2);
+      const queuedIds = snapshots().map((e) => e.id);
+      const highestQueuedSeq = Math.max(...store.state.queue.map((e) => e.seq));
+
+      // Back online: every queued snapshot is delivered (none dropped), then a fresh reconnect snapshot follows,
+      // although the first delivered batch already held snapshots.
+      online = true;
+      await waitFor(() => sent.some((e) => e.kind === "snapshot" && e.seq > highestQueuedSeq));
+      const sentIds = new Set(sent.map((e) => e.id));
+      for (const id of queuedIds) assert.ok(sentIds.has(id), `queued snapshot ${id} was dropped`);
+      const reconnect = sent.find((e) => e.kind === "snapshot" && e.seq > highestQueuedSeq);
+      assert.ok(reconnect, "no reconnect snapshot after the outage");
+
+    } finally {
+      await service.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("item 10: drops disposed PaseoApi, falls back to CLI, and re-attaches fresh PaseoApi", async () => {

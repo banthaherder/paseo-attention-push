@@ -14,6 +14,7 @@ Paseo Attention Push sends agent attention events from a Paseo daemon to an HTTP
 - Rejects HTTP redirects so lane bearer tokens go only to the configured endpoint.
 - Retries failed deliveries with jitter from 15 seconds to 15 minutes.
 - Sends a snapshot at start, on a schedule, and after reconnect.
+- Makes no periodic snapshot for a lane that is offline and holds an unsent snapshot. The queue drops a snapshot only for age or queue size.
 
 This plugin is push-only in v1. It does not answer permissions, cancel turns, archive agents, or write agent metadata.
 

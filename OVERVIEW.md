@@ -10,7 +10,7 @@ The Paseo app calls the plugin RPC `attention_push.attach` at load to attach a l
 
 The plugin reads the latest user message to extract optional ticket and dispatch headers. By default, it observes only agents that carry both a Hub execution line and a ticket header. It writes queued events to a local disk queue with mode `0600`. It posts batches of at most 50 events to `<endpoint>/api/ingest/<lane>/events` with a per-lane bearer token.
 
-When a delivery fails, the plugin retries with exponential backoff and jitter from 15 seconds to 15 minutes. After a reconnect, it drains queued batches and sends a fresh snapshot for that lane. It also sends a snapshot at start and at each configured interval.
+When a delivery fails, the plugin retries with exponential backoff and jitter from 15 seconds to 15 minutes. After a reconnect, it drains queued batches and sends a fresh snapshot for that lane. It also sends a snapshot at start and at each configured interval. While a lane is offline and holds an unsent snapshot, the plugin does not make a new periodic snapshot for that lane. The queue never drops a snapshot for any other reason than age or queue size.
 
 ## Setup
 

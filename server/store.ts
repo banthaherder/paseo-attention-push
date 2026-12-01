@@ -175,9 +175,9 @@ export class Store {
     envelope: AttentionEnvelope,
     limits: RetrySettings,
     nowMs = Date.now(),
-  ): { droppedExpired: number; droppedOverflow: number; droppedSupersededSnapshots: number } {
+  ): { droppedExpired: number; droppedOverflow: number } {
     if (this.closed) {
-      return { droppedExpired: 0, droppedOverflow: 0, droppedSupersededSnapshots: 0 };
+      return { droppedExpired: 0, droppedOverflow: 0 };
     }
     insertBySeq(this.state.queue, envelope);
     const pruned = pruneQueue(this.state.queue, limits, nowMs);
@@ -187,19 +187,18 @@ export class Store {
     return {
       droppedExpired: pruned.droppedExpired,
       droppedOverflow: pruned.droppedOverflow,
-      droppedSupersededSnapshots: pruned.droppedSupersededSnapshots,
     };
   }
 
   prune(
     limits: RetrySettings,
     nowMs = Date.now(),
-  ): { droppedExpired: number; droppedOverflow: number; droppedSupersededSnapshots: number } {
+  ): { droppedExpired: number; droppedOverflow: number } {
     if (this.closed) {
-      return { droppedExpired: 0, droppedOverflow: 0, droppedSupersededSnapshots: 0 };
+      return { droppedExpired: 0, droppedOverflow: 0 };
     }
     const pruned = pruneQueue(this.state.queue, limits, nowMs);
-    if (pruned.droppedExpired > 0 || pruned.droppedOverflow > 0 || pruned.droppedSupersededSnapshots > 0) {
+    if (pruned.droppedExpired > 0 || pruned.droppedOverflow > 0) {
       this.state.queue = pruned.queue;
       this.mutationGen += 1;
       this.saveBackground();
@@ -207,7 +206,6 @@ export class Store {
     return {
       droppedExpired: pruned.droppedExpired,
       droppedOverflow: pruned.droppedOverflow,
-      droppedSupersededSnapshots: pruned.droppedSupersededSnapshots,
     };
   }
 

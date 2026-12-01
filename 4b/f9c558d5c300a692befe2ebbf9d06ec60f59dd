@@ -1,0 +1,35 @@
+OVERVIEW.md
+  s_3b2cc0b6b01874::t_344b50a7a20096 38-39
+README.md
+  s_3b2cc0b6b01874::t_81495731efa2e4 78
+client/SettingsScreen.tsx
+  s_3b2cc0b6b01874::t_77af6b6957f6b0 10,16,20,26-31,251-258
+server/core.test.ts
+  s_3b2cc0b6b01874::t_6d8800b95ea4d2 22,149-169
+server/queue.ts
+  s_3b2cc0b6b01874::t_3112ab7d901c25 6-7
+server/routes.ts
+  s_3b2cc0b6b01874::t_3a67782698450b 3,44-64
+server/service.test.ts
+  s_3b2cc0b6b01874::t_d5e5a3e75bb0bc 628-665
+server/service.ts
+  s_3b2cc0b6b01874::t_51909a040907af 40,647-653,914
+shared/settings.ts
+  s_3b2cc0b6b01874::t_d256b633e3f101 19-22,130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4bf9c558d5c300a692befe2ebbf9d06ec60f59dd",
+  "prompts": {},
+  "sessions": {
+    "s_3b2cc0b6b01874": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_3b2cc0b6b01874",
+        "model": "unknown"
+      },
+      "human_author": "banthaherder <25264303+banthaherder@users.noreply.github.com>"
+    }
+  }
+}

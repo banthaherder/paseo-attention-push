@@ -101,13 +101,16 @@ export async function inspectAgentViaCli(
       const reqId = strField(p, "id", "Id", "requestId", "RequestId");
       if (!reqId) continue;
       const rawInput = (p.input ?? p.Input) as Record<string, unknown> | null | undefined;
+      // Copy only input.description; never copy title, description, command, or detail.
+      const safeInput =
+        rawInput && typeof rawInput === "object" && typeof rawInput.description === "string"
+          ? { description: rawInput.description }
+          : null;
       pendingPermissions.push({
         id: reqId,
         name: strField(p, "name", "Name", "tool", "Tool") || null,
         kind: strField(p, "kind", "Kind") || "tool",
-        title: strField(p, "title", "Title") || null,
-        description: strField(p, "description", "Description") || null,
-        input: rawInput && typeof rawInput === "object" ? rawInput : null,
+        input: safeInput,
       });
     }
   }

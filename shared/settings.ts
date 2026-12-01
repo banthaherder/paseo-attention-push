@@ -25,16 +25,32 @@ function isValidRegex(pattern: string): boolean {
   }
 }
 
-function isValidEndpoint(value: string): boolean {
-  if (!value) return true;
+export function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (lower === "localhost" || lower === "::1") return true;
+  const ipv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (!ipv4) return false;
+  return ipv4.slice(1).every((part) => Number(part) <= 255);
+}
+
+export function validateEndpointUrl(value: string, allowInsecureHttp: boolean): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
   try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (parsed.username || parsed.password) return false;
-    return true;
+    parsed = new URL(trimmed);
   } catch {
-    return false;
+    return "Endpoint must be a valid URL";
   }
+  if (parsed.username || parsed.password) {
+    return "Endpoint must not include embedded credentials";
+  }
+  if (parsed.protocol === "https:") return null;
+  if (parsed.protocol === "http:") {
+    if (allowInsecureHttp || isLoopbackHost(parsed.hostname)) return null;
+    return "Non-loopback http:// endpoints require allowInsecureHttp to be enabled";
+  }
+  return "Endpoint must use https:// (or http:// for loopback)";
 }
 
 export const RouteSchema = z.object({
@@ -99,26 +115,34 @@ export const DEFAULT_RETRY: RetrySettings = {
   maxQueue: 1000,
 };
 
-export const AttentionPushSettingsSchema = z.object({
-  enabled: z.boolean().default(false),
-  endpoint: z
-    .string()
-    .trim()
-    .refine(isValidEndpoint, "Endpoint must be an http:// or https:// URL without embedded credentials")
-    .default(""),
-  routes: z.array(RouteSchema).max(100).default([]),
-  hubAgentsOnly: z.boolean().default(true),
-  includeBackground: z.boolean().default(false),
-  correlation: CorrelationSchema.default(DEFAULT_CORRELATION),
-  events: EventsSettingsSchema.default(DEFAULT_EVENTS),
-  summaryMaxChars: z.number().int().min(20).max(1000).default(160),
-  redactPatterns: z
-    .array(z.string().min(1).refine(isValidRegex, "Invalid redact regex"))
-    .max(50)
-    .default([]),
-  retry: RetrySettingsSchema.default(DEFAULT_RETRY),
-  snapshotEverySec: z.number().int().min(0).max(86400).default(300),
-});
+export const AttentionPushSettingsSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    endpoint: z.string().trim().default(""),
+    allowInsecureHttp: z.boolean().default(false),
+    routes: z.array(RouteSchema).max(100).default([]),
+    hubAgentsOnly: z.boolean().default(true),
+    includeBackground: z.boolean().default(false),
+    correlation: CorrelationSchema.default(DEFAULT_CORRELATION),
+    events: EventsSettingsSchema.default(DEFAULT_EVENTS),
+    summaryMaxChars: z.number().int().min(20).max(1000).default(160),
+    redactPatterns: z
+      .array(z.string().min(1).refine(isValidRegex, "Invalid redact regex"))
+      .max(50)
+      .default([]),
+    retry: RetrySettingsSchema.default(DEFAULT_RETRY),
+    snapshotEverySec: z.number().int().min(0).max(86400).default(300),
+  })
+  .superRefine((values, ctx) => {
+    const error = validateEndpointUrl(values.endpoint, values.allowInsecureHttp);
+    if (error) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["endpoint"],
+        message: error,
+      });
+    }
+  });
 
 export type AttentionPushSettings = z.output<typeof AttentionPushSettingsSchema>;
 

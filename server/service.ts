@@ -31,6 +31,26 @@ import { readLaneToken, tokenFilePath, type Store } from "./store.ts";
 type PaseoApi = PluginHandlerContext["paseo"];
 type SettingsHandle = PluginSettings<typeof AttentionPushSettingsSchema>;
 
+export interface ServiceDeps {
+  now: () => number;
+  postBatch: typeof postEventsBatch;
+  readToken: typeof readLaneToken;
+  listAgentsCli: typeof listAgentsViaCli;
+  inspectAgentCli: typeof inspectAgentViaCli;
+  backoffMs: (attempts: number) => number;
+  startupDelayMs: number;
+}
+
+const DEFAULT_DEPS: ServiceDeps = {
+  now: () => Date.now(),
+  postBatch: postEventsBatch,
+  readToken: readLaneToken,
+  listAgentsCli: listAgentsViaCli,
+  inspectAgentCli: inspectAgentViaCli,
+  backoffMs: backoffDelayMs,
+  startupDelayMs: 600,
+};
+
 interface LaneDeliveryState {
   attempts: number;
   timer: ReturnType<typeof setTimeout> | null;
@@ -50,6 +70,11 @@ interface ResolvedScope {
   hubExecution: string | null;
 }
 
+interface ReservedSlot {
+  seq: number;
+  at: string;
+}
+
 interface SnapshotAgentEntry {
   id: string;
   workspaceId: string | null;
@@ -61,7 +86,6 @@ interface SnapshotAgentEntry {
     requestId: string;
     kind: string;
     tool: string;
-    title: string;
     summary: string;
   }>;
 }
@@ -97,8 +121,18 @@ type AgentRefSnapshot = {
   pendingPermissions?: Array<PermissionSummaryInput & { id: string }>;
 };
 
+function isDeadApiError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /disposed|closed|disconnected|destroyed|connection lost/i.test(message);
+}
+
 export class AttentionPushService {
+  private readonly store: Store;
+  private readonly settingsHandle: SettingsHandle;
+  private readonly deps: ServiceDeps;
+
   private settings: AttentionPushSettings = DEFAULT_SETTINGS;
+  private settingsLoaded = false;
   private settingsReady: Promise<void> = Promise.resolve();
   private unsubSettings: (() => void) | null = null;
   private paseo: PaseoApi | null = null;
@@ -106,20 +140,23 @@ export class AttentionPushService {
   private readonly stopController = new AbortController();
   private snapshotTimer: ReturnType<typeof setInterval> | null = null;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
-  private startupSnapshotDoneWithApi = false;
+  private startupSnapshotInFlightOrDoneWithApi = false;
   private lastSnapshotAt: string | null = null;
   private readonly lanes = new Map<string, LaneDeliveryState>();
 
-  private readonly store: Store;
-  private readonly settingsHandle: SettingsHandle;
-
-  constructor(store: Store, settingsHandle: SettingsHandle) {
+  constructor(store: Store, settingsHandle: SettingsHandle, deps: Partial<ServiceDeps> = {}) {
     this.store = store;
     this.settingsHandle = settingsHandle;
+    this.deps = { ...DEFAULT_DEPS, ...deps };
+  }
+
+  get isPaseoAttached(): boolean {
+    return this.paseo !== null;
   }
 
   start(): void {
     const applyState = (state: PluginSettingsState<typeof AttentionPushSettingsSchema>) => {
+      this.settingsLoaded = true;
       if (state.status === "ready") {
         this.settings = state.values;
       } else {
@@ -142,10 +179,11 @@ export class AttentionPushService {
             if (!this.stopped && this.isActive()) {
               void this.takeSnapshot("start");
             }
-          }, 600);
+          }, this.deps.startupDelayMs);
         }
       })
       .catch((error: unknown) => {
+        this.settingsLoaded = true;
         console.error("[paseo-attention-push] failed to read settings", error);
       });
 
@@ -160,19 +198,32 @@ export class AttentionPushService {
   }
 
   attach(paseo: PaseoApi): void {
-    if (this.paseo || this.stopped) return;
+    if (this.stopped) return;
+    const wasNull = this.paseo === null;
     this.paseo = paseo;
-    if (this.startupTimer) {
+    if (wasNull && this.startupTimer) {
       clearTimeout(this.startupTimer);
       this.startupTimer = null;
     }
-    if (!this.startupSnapshotDoneWithApi) {
+    if (!this.startupSnapshotInFlightOrDoneWithApi) {
+      this.startupSnapshotInFlightOrDoneWithApi = true;
       void this.settingsReady.then(() => {
-        if (!this.stopped && this.isActive() && !this.startupSnapshotDoneWithApi) {
+        if (!this.stopped && this.isActive() && this.paseo) {
           void this.takeSnapshot("start");
+        } else {
+          this.startupSnapshotInFlightOrDoneWithApi = false;
         }
       });
     }
+  }
+
+  private dropPaseoApi(api: PaseoApi, reason: unknown): void {
+    if (this.paseo !== api) return;
+    this.paseo = null;
+    this.startupSnapshotInFlightOrDoneWithApi = false;
+    console.warn(
+      `[paseo-attention-push] dropped stale PaseoApi (${reason instanceof Error ? reason.message : String(reason)})`,
+    );
   }
 
   async stop(): Promise<void> {
@@ -196,11 +247,34 @@ export class AttentionPushService {
         laneState.timer = null;
       }
     }
-    await this.store.flush();
+    await this.store.close();
   }
 
   private isActive(): boolean {
     return Boolean(this.settings.enabled && this.settings.endpoint.trim());
+  }
+
+  private nowIso(): string {
+    return new Date(this.deps.now()).toISOString();
+  }
+
+  /**
+   * Reserves seq and timestamp synchronously at hook entry (before any await) so concurrent
+   * fire-and-forget hooks and snapshots always receive monotonic seq values in arrival order.
+   */
+  private reserveEventSlot(
+    kind: AttentionEventKind,
+    agent?: Pick<PluginHookAgent, "cwd" | "background">,
+  ): ReservedSlot | null {
+    if (this.stopped || this.store.isClosed) return null;
+    if (this.settingsLoaded) {
+      if (!this.isActive() || !this.settings.events[kind]) return null;
+      if (agent) {
+        if (agent.background && !this.settings.includeBackground) return null;
+        if (!matchRoute(agent.cwd, this.settings.routes)) return null;
+      }
+    }
+    return { seq: this.store.nextSeq(), at: this.nowIso() };
   }
 
   private reconfigureTimers(): void {
@@ -249,7 +323,7 @@ export class AttentionPushService {
         let hasToken = false;
         try {
           tokenPath = tokenFilePath(lane, this.store.dir);
-          const read = await readLaneToken(lane, this.store.dir);
+          const read = await this.deps.readToken(lane, this.store.dir);
           hasToken = read.token !== null;
         } catch {
           hasToken = false;
@@ -282,7 +356,7 @@ export class AttentionPushService {
   async onTurnBefore(agent: PluginHookAgent, paseo: PaseoApi): Promise<void> {
     this.attach(paseo);
     await this.settingsReady;
-    if (!this.isActive()) return;
+    if (this.stopped || !this.isActive()) return;
     // Populate correlation cache early so permission and archive hooks always have it.
     await this.resolveAgentScope(agent, paseo, true);
   }
@@ -293,16 +367,21 @@ export class AttentionPushService {
     paseo: PaseoApi,
   ): Promise<void> {
     this.attach(paseo);
-    await this.settingsReady;
-    if (!this.isActive() || !this.settings.events["permission.requested"]) return;
-    const scope = await this.resolveAgentScope(agent, paseo, true);
-    if (!scope) return;
+    const slot = this.reserveEventSlot("permission.requested", agent);
+    if (!slot) return;
 
-    const { tool, title, summary } = summarizePermission(request, {
+    await this.settingsReady;
+    if (this.stopped || !this.isActive() || !this.settings.events["permission.requested"]) return;
+    const scope = await this.resolveAgentScope(agent, paseo, true);
+    if (!scope || this.stopped) return;
+
+    const { tool, summary } = summarizePermission(request, {
       summaryMaxChars: this.settings.summaryMaxChars,
       redactPatterns: this.settings.redactPatterns,
     });
     this.enqueueEvent({
+      seq: slot.seq,
+      at: slot.at,
       lane: scope.lane,
       kind: "permission.requested",
       scope,
@@ -311,7 +390,6 @@ export class AttentionPushService {
         requestId: request.id,
         kind: request.kind ?? "tool",
         tool,
-        title,
         summary,
       },
     });
@@ -324,12 +402,17 @@ export class AttentionPushService {
     paseo: PaseoApi,
   ): Promise<void> {
     this.attach(paseo);
+    const slot = this.reserveEventSlot("permission.resolved", agent);
+    if (!slot) return;
+
     await this.settingsReady;
-    if (!this.isActive() || !this.settings.events["permission.resolved"]) return;
+    if (this.stopped || !this.isActive() || !this.settings.events["permission.resolved"]) return;
     const scope = await this.resolveAgentScope(agent, paseo, true);
-    if (!scope) return;
+    if (!scope || this.stopped) return;
 
     this.enqueueEvent({
+      seq: slot.seq,
+      at: slot.at,
       lane: scope.lane,
       kind: "permission.resolved",
       scope,
@@ -348,10 +431,13 @@ export class AttentionPushService {
     paseo: PaseoApi,
   ): Promise<void> {
     this.attach(paseo);
+    const slot = this.reserveEventSlot("turn.finished", agent);
+    if (!slot) return;
+
     await this.settingsReady;
-    if (!this.isActive() || !this.settings.events["turn.finished"]) return;
+    if (this.stopped || !this.isActive() || !this.settings.events["turn.finished"]) return;
     const scope = await this.resolveAgentScope(agent, paseo, true);
-    if (!scope) return;
+    if (!scope || this.stopped) return;
 
     const data: Record<string, unknown> = {
       turnId,
@@ -370,7 +456,10 @@ export class AttentionPushService {
       }
     }
 
+    if (this.stopped) return;
     this.enqueueEvent({
+      seq: slot.seq,
+      at: slot.at,
       lane: scope.lane,
       kind: "turn.finished",
       scope,
@@ -385,16 +474,21 @@ export class AttentionPushService {
     paseo: PaseoApi,
   ): Promise<void> {
     this.attach(paseo);
+    const slot = this.reserveEventSlot("agent.archived", agent);
+
     await this.settingsReady;
-    if (!this.isActive() || !this.settings.events["agent.archived"]) {
+    if (this.stopped) return;
+    if (!slot || !this.isActive() || !this.settings.events["agent.archived"]) {
       this.store.forgetAgent(agent.id);
       return;
     }
     const scope = await this.resolveAgentScope(agent, paseo, false);
     this.store.forgetAgent(agent.id);
-    if (!scope) return;
+    if (!scope || this.stopped) return;
 
     this.enqueueEvent({
+      seq: slot.seq,
+      at: slot.at,
       lane: scope.lane,
       kind: "agent.archived",
       scope,
@@ -405,16 +499,24 @@ export class AttentionPushService {
 
   async onWorkspaceArchiveAfter(workspace: PluginHookWorkspace, paseo: PaseoApi): Promise<void> {
     this.attach(paseo);
+    const slot = this.reserveEventSlot("workspace.archived", {
+      cwd: workspace.cwd,
+      background: false,
+    });
+
     await this.settingsReady;
+    if (this.stopped) return;
     const trackedInWorkspace = this.store.agentsInWorkspace(workspace.id);
     this.store.forgetWorkspace(workspace.id);
-    if (!this.isActive() || !this.settings.events["workspace.archived"]) return;
+    if (!slot || !this.isActive() || !this.settings.events["workspace.archived"]) return;
 
     const route = matchRoute(workspace.cwd, this.settings.routes);
     if (!route) return;
     if (this.settings.hubAgentsOnly && trackedInWorkspace.length === 0) return;
 
     this.enqueueEvent({
+      seq: slot.seq,
+      at: slot.at,
       lane: route.lane,
       kind: "workspace.archived",
       agent: {
@@ -441,7 +543,8 @@ export class AttentionPushService {
         .filter((entry) => entry.item?.type === "user_message" && typeof entry.item.text === "string")
         .map((entry) => entry.item!.text!);
       return findLatestCorrelation(userMessages, this.settings.correlation);
-    } catch {
+    } catch (error) {
+      if (isDeadApiError(error)) this.dropPaseoApi(paseo, error);
       return null;
     }
   }
@@ -465,7 +568,8 @@ export class AttentionPushService {
         }
       }
       return lastAssistantText ? parseTurnFooter(lastAssistantText) : {};
-    } catch {
+    } catch (error) {
+      if (isDeadApiError(error)) this.dropPaseoApi(paseo, error);
       return {};
     }
   }
@@ -493,16 +597,18 @@ export class AttentionPushService {
       return null;
     }
 
-    this.store.rememberAgent(agent.id, {
-      lane: route.lane,
-      cwd: agent.cwd,
-      workspaceId: agent.workspaceId ?? null,
-      key,
-      dispatch,
-      hubExecution,
-      background: Boolean(agent.background),
-      updatedAt: new Date().toISOString(),
-    });
+    if (!this.stopped) {
+      this.store.rememberAgent(agent.id, {
+        lane: route.lane,
+        cwd: agent.cwd,
+        workspaceId: agent.workspaceId ?? null,
+        key,
+        dispatch,
+        hubExecution,
+        background: Boolean(agent.background),
+        updatedAt: this.nowIso(),
+      });
+    }
 
     return {
       lane: route.lane,
@@ -515,30 +621,80 @@ export class AttentionPushService {
   // ---------------------------------------------------------------- snapshots
 
   async takeSnapshot(reason: string, onlyLane?: string): Promise<number> {
+    if (this.stopped || this.store.isClosed) return 0;
+
+    // Reserve snapshot seq(s) synchronously BEFORE any await / agent read so any hook that fires
+    // while this snapshot reads agents receives a strictly higher seq and cannot be erased by it.
+    const snapshotAt = this.nowIso();
+    let reservedByLane: Map<string, number> | null = null;
+    let preWaitSeq: number | null = null;
+
+    if (this.settingsLoaded) {
+      if (!this.isActive() || !this.settings.events.snapshot) return 0;
+      const lanesNow = onlyLane ? [onlyLane] : configuredLanes(this.settings.routes);
+      if (lanesNow.length === 0) return 0;
+      reservedByLane = new Map(lanesNow.map((lane) => [lane, this.store.nextSeq()]));
+    } else {
+      preWaitSeq = this.store.nextSeq();
+    }
+
     await this.settingsReady;
     if (this.stopped || !this.isActive() || !this.settings.events.snapshot) return 0;
 
-    const targetLanes = onlyLane ? [onlyLane] : configuredLanes(this.settings.routes);
+    const targetLanes = reservedByLane
+      ? [...reservedByLane.keys()]
+      : onlyLane
+        ? [onlyLane]
+        : configuredLanes(this.settings.routes);
     if (targetLanes.length === 0) return 0;
-    const targetSet = new Set(targetLanes);
+    if (!reservedByLane) {
+      reservedByLane = new Map(
+        targetLanes.map((lane, index) => [
+          lane,
+          index === 0 && preWaitSeq !== null ? preWaitSeq : this.store.nextSeq(),
+        ]),
+      );
+    }
 
+    const targetSet = new Set(targetLanes);
     const byLane = new Map<string, SnapshotAgentEntry[]>();
     for (const lane of targetLanes) byLane.set(lane, []);
 
-    const collected = this.paseo
-      ? await this.collectSnapshotViaApi(this.paseo, targetSet, byLane)
-      : await this.collectSnapshotViaCli(targetSet, byLane);
+    let collected = false;
+    let usedApi = false;
+    const api = this.paseo;
+    if (api) {
+      const apiOutcome = await this.collectSnapshotViaApi(api, targetSet, byLane);
+      if (apiOutcome === "ok") {
+        collected = true;
+        usedApi = true;
+      } else if (apiOutcome === "api-dead") {
+        // Drop dead PaseoApi and fall back immediately to CLI for this snapshot.
+        for (const lane of targetLanes) byLane.set(lane, []);
+        collected = await this.collectSnapshotViaCli(targetSet, byLane);
+      }
+    } else {
+      collected = await this.collectSnapshotViaCli(targetSet, byLane);
+    }
 
+    if (this.stopped) return 0;
     if (!collected) {
       console.warn(`[paseo-attention-push] skipped ${reason} snapshot because agent listing failed`);
       return 0;
     }
-    if (this.paseo) this.startupSnapshotDoneWithApi = true;
+    if (usedApi) {
+      this.startupSnapshotInFlightOrDoneWithApi = true;
+    } else if (reason === "start") {
+      this.startupSnapshotInFlightOrDoneWithApi = false;
+    }
 
-    this.lastSnapshotAt = new Date().toISOString();
+    this.lastSnapshotAt = this.nowIso();
     let queued = 0;
     for (const lane of targetLanes) {
+      const seq = reservedByLane.get(lane)!;
       this.enqueueEvent({
+        seq,
+        at: snapshotAt,
         lane,
         kind: "snapshot",
         data: {
@@ -555,7 +711,7 @@ export class AttentionPushService {
     paseo: PaseoApi,
     targetLanes: ReadonlySet<string>,
     byLane: Map<string, SnapshotAgentEntry[]>,
-  ): Promise<boolean> {
+  ): Promise<"ok" | "api-dead" | "failed"> {
     const candidates: AgentListPage["entries"] = [];
     let cursor: string | undefined;
     try {
@@ -573,8 +729,8 @@ export class AttentionPushService {
         cursor = result.pageInfo.nextCursor;
       }
     } catch (error) {
-      console.error("[paseo-attention-push] agents.list failed for snapshot", error);
-      return false;
+      this.dropPaseoApi(paseo, error);
+      return "api-dead";
     }
 
     const redactionOpts = {
@@ -583,6 +739,7 @@ export class AttentionPushService {
     };
 
     for (const { agent } of candidates) {
+      if (this.stopped) return "failed";
       if (agent.archivedAt) continue;
       if (agent.background && !this.settings.includeBackground) continue;
       const route = matchRoute(agent.cwd, this.settings.routes);
@@ -593,7 +750,11 @@ export class AttentionPushService {
         const ref = paseo.agents.ref(agent.id);
         await ref.refresh();
         snap = ref.current() as AgentRefSnapshot | null;
-      } catch {
+      } catch (error) {
+        if (isDeadApiError(error)) {
+          this.dropPaseoApi(paseo, error);
+          return "api-dead";
+        }
         // Spec 4.2: omit agents we failed to read so the server keeps their existing pending state.
         continue;
       }
@@ -629,7 +790,7 @@ export class AttentionPushService {
         ...(pendingDetails.length ? { pendingDetails } : {}),
       });
     }
-    return true;
+    return "ok";
   }
 
   private async collectSnapshotViaCli(
@@ -638,7 +799,7 @@ export class AttentionPushService {
   ): Promise<boolean> {
     let listed;
     try {
-      listed = await listAgentsViaCli(this.settings.includeBackground, this.stopController.signal);
+      listed = await this.deps.listAgentsCli(this.settings.includeBackground, this.stopController.signal);
     } catch (error) {
       console.warn(
         `[paseo-attention-push] CLI fallback snapshot unavailable (${error instanceof Error ? error.message : String(error)})`,
@@ -652,13 +813,14 @@ export class AttentionPushService {
     };
 
     for (const item of listed) {
+      if (this.stopped) return false;
       if (item.background && !this.settings.includeBackground) continue;
       const route = matchRoute(item.cwd, this.settings.routes);
       if (!route || !targetLanes.has(route.lane)) continue;
 
       let inspected;
       try {
-        inspected = await inspectAgentViaCli(item.id, this.stopController.signal);
+        inspected = await this.deps.inspectAgentCli(item.id, this.stopController.signal);
       } catch {
         continue;
       }
@@ -693,17 +855,20 @@ export class AttentionPushService {
   // ---------------------------------------------------------------- queueing & delivery
 
   private enqueueEvent(input: {
+    seq: number;
+    at: string;
     lane: string;
     kind: AttentionEventKind;
     scope?: ResolvedScope;
     agent?: EventAgentRef;
     data: Record<string, unknown>;
   }): void {
+    if (this.stopped || this.store.isClosed) return;
     const envelope: AttentionEnvelope = {
       v: 1,
       id: randomUUID(),
-      seq: this.store.nextSeq(),
-      at: new Date().toISOString(),
+      seq: input.seq,
+      at: input.at,
       install: this.store.state.install,
       lane: input.lane,
       kind: input.kind,
@@ -714,7 +879,11 @@ export class AttentionPushService {
       data: input.data,
     };
 
-    const { droppedExpired, droppedOverflow } = this.store.enqueue(envelope, this.settings.retry);
+    const { droppedExpired, droppedOverflow } = this.store.enqueue(
+      envelope,
+      this.settings.retry,
+      this.deps.now(),
+    );
     if (droppedExpired > 0 || droppedOverflow > 0) {
       console.warn(
         `[paseo-attention-push] queue pruned (expired=${droppedExpired}, overflow=${droppedOverflow})`,
@@ -724,7 +893,7 @@ export class AttentionPushService {
   }
 
   private scheduleAllQueuedLanes(resetBackoff: boolean): void {
-    if (!this.isActive()) return;
+    if (this.stopped || !this.isActive()) return;
     const queuedLanes = new Set(this.store.state.queue.map((item) => item.lane));
     for (const lane of queuedLanes) {
       if (resetBackoff) {
@@ -743,19 +912,19 @@ export class AttentionPushService {
     if (this.stopped || !this.isActive()) return;
     const st = this.laneState(lane);
     if (st.inFlight || st.timer) return;
-    const delayMs = useBackoff ? backoffDelayMs(st.attempts) : 0;
+    const delayMs = useBackoff ? this.deps.backoffMs(st.attempts) : 0;
     st.timer = setTimeout(() => {
       st.timer = null;
       void this.flushLane(lane);
     }, delayMs);
   }
 
-  private async flushLane(lane: string): Promise<void> {
+  async flushLane(lane: string): Promise<void> {
     if (this.stopped || !this.isActive()) return;
     const st = this.laneState(lane);
     if (st.inFlight) return;
 
-    this.store.prune(this.settings.retry);
+    this.store.prune(this.settings.retry, this.deps.now());
     const batch = selectLaneBatch(this.store.state.queue, lane, st.batchLimit);
     if (batch.length === 0) return;
 
@@ -764,7 +933,7 @@ export class AttentionPushService {
     try {
       let tokenResult;
       try {
-        tokenResult = await readLaneToken(lane, this.store.dir);
+        tokenResult = await this.deps.readToken(lane, this.store.dir);
       } catch (error) {
         st.attempts += 1;
         st.disconnected = true;
@@ -790,13 +959,27 @@ export class AttentionPushService {
       }
       st.warnedMissingToken = false;
 
-      const result = await postEventsBatch({
+      // Flush seq and queued batch to disk before sending so a crash can never reuse a sent seq.
+      try {
+        await this.store.persistNow();
+      } catch (error) {
+        st.attempts += 1;
+        st.disconnected = true;
+        st.lastError = `State persist failed: ${error instanceof Error ? error.message : String(error)}`;
+        console.error(`[paseo-attention-push] state persist failed before send for lane ${lane}`);
+        return;
+      }
+      if (this.stopped) return;
+
+      const result = await this.deps.postBatch({
         endpoint: this.settings.endpoint,
+        allowInsecureHttp: this.settings.allowInsecureHttp,
         lane,
         token: tokenResult.token,
         events: batch,
         signal: this.stopController.signal,
       });
+      if (this.stopped) return;
 
       if (result.ok) {
         const deliveredIds = new Set(batch.map((e) => e.id));
@@ -805,7 +988,7 @@ export class AttentionPushService {
         st.attempts = 0;
         st.disconnected = false;
         st.batchLimit = MAX_BATCH_SIZE;
-        st.lastDeliveryAt = new Date().toISOString();
+        st.lastDeliveryAt = this.nowIso();
         st.lastError = null;
         if (wasDisconnected && !batch.some((e) => e.kind === "snapshot")) {
           triggerReconnectSnapshot = true;
@@ -814,9 +997,19 @@ export class AttentionPushService {
       }
 
       st.lastError = result.error;
-      if (result.splitBatch && batch.length > 1) {
-        st.batchLimit = Math.max(1, Math.floor(batch.length / 2));
-        console.warn(`[paseo-attention-push] reducing batch size for lane ${lane} to ${st.batchLimit}`);
+      if (result.splitBatch) {
+        if (batch.length > 1) {
+          st.batchLimit = Math.max(1, Math.floor(batch.length / 2));
+          console.warn(`[paseo-attention-push] reducing batch size for lane ${lane} to ${st.batchLimit}`);
+          return;
+        }
+        const dropped = batch[0]!;
+        console.error(
+          `[paseo-attention-push] dropping oversized event (HTTP 413): kind=${dropped.kind} seq=${dropped.seq}`,
+        );
+        this.store.markDelivered(new Set([dropped.id]));
+        st.batchLimit = MAX_BATCH_SIZE;
+        st.attempts = 0;
         return;
       }
 
@@ -826,8 +1019,11 @@ export class AttentionPushService {
           console.warn(`[paseo-attention-push] lane ${lane} payload rejected; retrying events individually`);
           return;
         }
-        console.error(`[paseo-attention-push] dropping rejected event ${batch[0]?.id} for lane ${lane}: ${result.error}`);
-        this.store.markDelivered(new Set(batch.map((e) => e.id)));
+        const dropped = batch[0]!;
+        console.error(
+          `[paseo-attention-push] dropping rejected event: kind=${dropped.kind} seq=${dropped.seq}`,
+        );
+        this.store.markDelivered(new Set([dropped.id]));
         st.batchLimit = MAX_BATCH_SIZE;
         return;
       }
@@ -840,11 +1036,10 @@ export class AttentionPushService {
       if (!this.stopped && this.isActive()) {
         if (triggerReconnectSnapshot) {
           void this.takeSnapshot("reconnect", lane);
-        } else {
-          const remaining = selectLaneBatch(this.store.state.queue, lane, 1);
-          if (remaining.length > 0) {
-            this.scheduleLaneFlush(lane, st.attempts > 0);
-          }
+        }
+        const remaining = selectLaneBatch(this.store.state.queue, lane, 1);
+        if (remaining.length > 0) {
+          this.scheduleLaneFlush(lane, st.attempts > 0);
         }
       }
     }

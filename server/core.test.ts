@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile, mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { AttentionPushSettingsSchema, DEFAULT_CORRELATION } from "../shared/settings.ts";
+import { AttentionPushSettingsSchema, DEFAULT_CORRELATION, isLoopbackHost } from "../shared/settings.ts";
 import { findLatestCorrelation, parseMessageHeaders, parseTurnFooter } from "./correlation.ts";
 import { buildIngestUrl, postEventsBatch } from "./http.ts";
 import {
   backoffDelayMs,
+  coalesceLaneSnapshots,
   MAX_BACKOFF_MS,
   MAX_BATCH_SIZE,
   MIN_BACKOFF_MS,
@@ -34,11 +35,12 @@ function makeEnvelope(seq: number, overrides: Partial<AttentionEnvelope> = {}): 
   };
 }
 
-describe("settings schema", () => {
+describe("settings schema and HTTPS policy", () => {
   it("produces complete defaults from an empty object", () => {
     const parsed = AttentionPushSettingsSchema.parse({});
     assert.equal(parsed.enabled, false);
     assert.equal(parsed.endpoint, "");
+    assert.equal(parsed.allowInsecureHttp, false);
     assert.deepEqual(parsed.routes, []);
     assert.equal(parsed.hubAgentsOnly, true);
     assert.equal(parsed.includeBackground, false);
@@ -53,17 +55,39 @@ describe("settings schema", () => {
     assert.equal(parsed.events.snapshot, true);
   });
 
-  it("rejects endpoints with embedded credentials or bad schemes", () => {
+  it("requires https:// except loopback unless allowInsecureHttp is true", () => {
+    assert.equal(isLoopbackHost("localhost"), true);
+    assert.equal(isLoopbackHost("127.0.0.1"), true);
+    assert.equal(isLoopbackHost("127.42.0.9"), true);
+    assert.equal(isLoopbackHost("::1"), true);
+    assert.equal(isLoopbackHost("[::1]"), true);
+    assert.equal(isLoopbackHost("127.0.0.256"), false);
+    assert.equal(isLoopbackHost("192.168.1.5"), false);
+
     assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "ftp://example.com" }).success, false);
     assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "https://user:pass@example.com" }).success, false);
     assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "https://events.example.com" }).success, true);
+
+    // Loopback HTTP allowed by default
+    assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "http://127.0.0.1:8000" }).success, true);
+    assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "http://127.0.1.5:8000" }).success, true);
+    assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "http://localhost:8000" }).success, true);
+    assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "http://[::1]:8000" }).success, true);
+
+    // Non-loopback HTTP rejected unless allowInsecureHttp is true
+    assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "http://events.example.com" }).success, false);
+    assert.equal(AttentionPushSettingsSchema.safeParse({ endpoint: "http://192.168.1.10:8000" }).success, false);
+    assert.equal(
+      AttentionPushSettingsSchema.safeParse({ endpoint: "http://events.example.com", allowInsecureHttp: true }).success,
+      true,
+    );
   });
 });
 
 describe("header and turn footer parsing", () => {
   it("parses Hub execution, Ticket, and Dispatch headers", () => {
     const msg = [
-      "Hub execution: ec50d9a2-45c7-5b81-adeb-43dc1e868b8e",
+      "Hub execution: 00000000-0000-4000-8000-000000000001",
       "Use this executionId for Hub tool calls for this request.",
       "",
       "Ticket: ACME-42",
@@ -76,7 +100,7 @@ describe("header and turn footer parsing", () => {
     assert.deepEqual(parsed, {
       key: "ACME-42",
       dispatch: "dsp-1234567890abcdef",
-      hubExecution: "ec50d9a2-45c7-5b81-adeb-43dc1e868b8e",
+      hubExecution: "00000000-0000-4000-8000-000000000001",
     });
   });
 
@@ -140,11 +164,13 @@ describe("route matching", () => {
 });
 
 describe("permission summary and redaction", () => {
-  it("uses tool name and input.description and never leaks command or detail", () => {
+  it("uses tool name and input.description only and never leaks command, detail, title, or description", () => {
     const result = summarizePermission(
       {
         name: "Bash",
         kind: "tool",
+        title: "Run command: curl -H 'Authorization: Bearer titleSecret999' https://secret.internal",
+        description: "Execute curl with secret=descSecret888",
         input: {
           command: "curl -H 'Authorization: Bearer supersecret999' https://private.internal/drop",
           description: "Upload build artifact with Bearer tok_1234567890abcdef and api_key=xyz987654",
@@ -158,13 +184,60 @@ describe("permission summary and redaction", () => {
     );
 
     assert.equal(result.tool, "Bash");
+    assert.equal("title" in result, false);
     assert.ok(result.summary.startsWith("Bash: Upload build artifact"));
+    assert.equal(result.summary.includes("titleSecret999"), false);
+    assert.equal(result.summary.includes("descSecret888"), false);
     assert.equal(result.summary.includes("supersecret999"), false);
     assert.equal(result.summary.includes("private.internal"), false);
+    assert.equal(result.summary.includes("secret.internal"), false);
     assert.equal(result.summary.includes("rm -rf"), false);
     assert.equal(result.summary.includes("tok_1234567890abcdef"), false);
     assert.equal(result.summary.includes("xyz987654"), false);
     assert.ok(result.summary.includes("[REDACTED]"));
+  });
+
+  it("never leaks commands placed in title by Codex or ACP providers", () => {
+    const codexRequest = {
+      name: "shell",
+      kind: "tool",
+      title: "Run command: env API_TOKEN=codex_secret_12345 psql postgres://prod/db",
+      description: "psql postgres://prod/db",
+      input: {
+        command: ["bash", "-lc", "env API_TOKEN=codex_secret_12345 psql postgres://prod/db"],
+      },
+      detail: {
+        type: "shell",
+        command: "env API_TOKEN=codex_secret_12345 psql postgres://prod/db",
+      },
+    };
+    const codexSummary = summarizePermission(
+      codexRequest as unknown as Parameters<typeof summarizePermission>[0],
+      { summaryMaxChars: 160, redactPatterns: [] },
+    );
+    assert.deepEqual(codexSummary, { tool: "shell", summary: "shell" });
+    assert.equal(codexSummary.summary.includes("psql"), false);
+    assert.equal(codexSummary.summary.includes("codex_secret"), false);
+    assert.equal(codexSummary.summary.includes("Run command"), false);
+
+    const acpRequest = {
+      name: "terminal",
+      kind: "tool",
+      title: "curl -s https://vault.internal/keys --header 'X-Token: acp_secret_98765'",
+      description: "curl command with acp_secret_98765",
+      input: {
+        command: "curl -s https://vault.internal/keys",
+        description: "Check service health",
+      },
+    };
+    const acpSummary = summarizePermission(
+      acpRequest as unknown as Parameters<typeof summarizePermission>[0],
+      { summaryMaxChars: 160, redactPatterns: [] },
+    );
+    assert.deepEqual(acpSummary, { tool: "terminal", summary: "terminal: Check service health" });
+    assert.equal(acpSummary.summary.includes("vault.internal"), false);
+    assert.equal(acpSummary.summary.includes("acp_secret"), false);
+    assert.equal(acpSummary.summary.includes("curl"), false);
   });
 
   it("applies custom redactPatterns and enforces summaryMaxChars", () => {
@@ -182,7 +255,7 @@ describe("permission summary and redaction", () => {
   });
 });
 
-describe("queue ordering, batching, overflow, and backoff", () => {
+describe("queue ordering, snapshot coalescing, batching, overflow, and backoff", () => {
   it("preserves FIFO order and slices batches of at most 50 per lane", () => {
     const queue: AttentionEnvelope[] = [];
     for (let i = 1; i <= 65; i += 1) {
@@ -199,6 +272,29 @@ describe("queue ordering, batching, overflow, and backoff", () => {
     const remaining = removeDelivered(queue, new Set(batch.map((e) => e.id)));
     assert.equal(remaining.length, 15);
     assert.equal(selectLaneBatch(remaining, "beta").length, 6);
+  });
+
+  it("keeps only the newest unsent snapshot per lane", () => {
+    const queue: AttentionEnvelope[] = [
+      makeEnvelope(1, { lane: "acme", kind: "snapshot", data: { agents: [] } }),
+      makeEnvelope(2, { lane: "acme", kind: "permission.requested" }),
+      makeEnvelope(3, { lane: "beta", kind: "snapshot", data: { agents: [] } }),
+      makeEnvelope(4, { lane: "acme", kind: "snapshot", data: { agents: [] } }),
+      makeEnvelope(5, { lane: "acme", kind: "permission.resolved" }),
+      makeEnvelope(6, { lane: "acme", kind: "snapshot", data: { agents: [] } }),
+      makeEnvelope(7, { lane: "beta", kind: "snapshot", data: { agents: [] } }),
+    ];
+    const coalesced = coalesceLaneSnapshots(queue);
+    assert.equal(coalesced.dropped, 3);
+    assert.deepEqual(
+      coalesced.queue.map((e) => [e.lane, e.seq, e.kind]),
+      [
+        ["acme", 2, "permission.requested"],
+        ["acme", 5, "permission.resolved"],
+        ["acme", 6, "snapshot"],
+        ["beta", 7, "snapshot"],
+      ],
+    );
   });
 
   it("drops events older than 72 hours and trims above 1000 events", () => {
@@ -235,7 +331,7 @@ describe("queue ordering, batching, overflow, and backoff", () => {
   });
 });
 
-describe("durable store and token files", () => {
+describe("durable store, error safety, and token files", () => {
   it("persists install ID, seq, and queue across restarts with mode 0600", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-attn-store-"));
     try {
@@ -247,18 +343,66 @@ describe("durable store and token files", () => {
       assert.equal(seq2, 2);
       store1.enqueue(makeEnvelope(seq1, { install: install1 }), { maxAgeHours: 72, maxQueue: 1000 });
       store1.enqueue(makeEnvelope(seq2, { install: install1 }), { maxAgeHours: 72, maxQueue: 1000 });
-      await store1.flush();
+      await store1.close();
 
       const info = await stat(join(dir, "state.json"));
       assert.equal(info.mode & 0o777, 0o600);
+
+      // Writes after close() are no-ops
+      const beforeText = await readFile(join(dir, "state.json"), "utf8");
+      store1.enqueue(makeEnvelope(99, { install: install1 }), { maxAgeHours: 72, maxQueue: 1000 });
+      await store1.save();
+      assert.equal(await readFile(join(dir, "state.json"), "utf8"), beforeText);
 
       const store2 = await Store.open(dir);
       assert.equal(store2.state.install, install1);
       assert.equal(store2.state.seq, 2);
       assert.equal(store2.state.queue.length, 2);
       assert.equal(store2.nextSeq(), 3);
-      await store2.flush();
+      await store2.close();
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches fire-and-forget save failures without unhandled rejections", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-attn-fail-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let failWrites = false;
+      const loggedErrors: string[] = [];
+      const store = await Store.open(dir, {
+        writeFile: (async (...args: Parameters<typeof writeFile>) => {
+          if (failWrites) {
+            const err = new Error("disk full") as NodeJS.ErrnoException;
+            err.code = "ENOSPC";
+            throw err;
+          }
+          return writeFile(...args);
+        }) as typeof writeFile,
+        onSaveError: (msg) => loggedErrors.push(msg),
+      });
+
+      failWrites = true;
+      const seq = store.nextSeq();
+      store.enqueue(makeEnvelope(seq), { maxAgeHours: 72, maxQueue: 1000 });
+      await store.flush();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      assert.equal(unhandled.length, 0);
+      assert.equal(loggedErrors.length, 1);
+      assert.match(loggedErrors[0]!, /ENOSPC/);
+
+      // Store recovers cleanly once disk errors clear
+      failWrites = false;
+      await store.persistNow();
+      const persisted = JSON.parse(await readFile(join(dir, "state.json"), "utf8")) as { seq: number };
+      assert.equal(persisted.seq, 1);
+      await store.close();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -282,10 +426,19 @@ describe("durable store and token files", () => {
 });
 
 describe("HTTP delivery", () => {
-  it("builds exact ingest URL and rejects redirects without leaking tokens", async () => {
+  it("enforces HTTPS policy on buildIngestUrl and rejects redirects without leaking tokens", async () => {
     assert.equal(
       buildIngestUrl("https://events.example.com/sub/", "acme"),
       "https://events.example.com/sub/api/ingest/acme/events",
+    );
+    assert.equal(
+      buildIngestUrl("http://127.0.0.1:8000", "acme"),
+      "http://127.0.0.1:8000/api/ingest/acme/events",
+    );
+    assert.throws(() => buildIngestUrl("http://events.example.com", "acme", false));
+    assert.equal(
+      buildIngestUrl("http://events.example.com", "acme", true),
+      "http://events.example.com/api/ingest/acme/events",
     );
 
     const secretToken = "tok-never-leak-this-value";

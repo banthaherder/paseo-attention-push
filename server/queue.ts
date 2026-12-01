@@ -29,11 +29,40 @@ export interface PruneResult {
   queue: AttentionEnvelope[];
   droppedExpired: number;
   droppedOverflow: number;
+  droppedSupersededSnapshots: number;
 }
 
 /**
- * Drops events older than maxAgeHours, then trims oldest events above maxQueue.
- * Preserves FIFO order of surviving events.
+ * Keeps only the newest (highest-seq) unsent snapshot per lane so repeated periodic snapshots
+ * cannot crowd out real events during a long outage.
+ */
+export function coalesceLaneSnapshots(queue: readonly AttentionEnvelope[]): {
+  queue: AttentionEnvelope[];
+  dropped: number;
+} {
+  const newestSeqByLane = new Map<string, number>();
+  for (const item of queue) {
+    if (item.kind !== "snapshot") continue;
+    const prev = newestSeqByLane.get(item.lane);
+    if (prev === undefined || item.seq > prev) {
+      newestSeqByLane.set(item.lane, item.seq);
+    }
+  }
+  let dropped = 0;
+  const kept: AttentionEnvelope[] = [];
+  for (const item of queue) {
+    if (item.kind === "snapshot" && item.seq !== newestSeqByLane.get(item.lane)) {
+      dropped += 1;
+      continue;
+    }
+    kept.push(item);
+  }
+  return { queue: kept, dropped };
+}
+
+/**
+ * Coalesces superseded per-lane snapshots, drops events older than maxAgeHours,
+ * then trims oldest events above maxQueue. Preserves seq/FIFO order of surviving events.
  */
 export function pruneQueue(
   queue: readonly AttentionEnvelope[],
@@ -43,9 +72,10 @@ export function pruneQueue(
   const maxAgeMs = Math.max(1, limits.maxAgeHours) * 3_600_000;
   const maxQueue = Math.max(1, Math.floor(limits.maxQueue));
 
+  const coalesced = coalesceLaneSnapshots(queue);
   let droppedExpired = 0;
   const fresh: AttentionEnvelope[] = [];
-  for (const item of queue) {
+  for (const item of coalesced.queue) {
     const parsed = Date.parse(item.at);
     if (Number.isFinite(parsed) && nowMs - parsed > maxAgeMs) {
       droppedExpired += 1;
@@ -61,11 +91,31 @@ export function pruneQueue(
     surviving = fresh.slice(fresh.length - maxQueue);
   }
 
-  return { queue: surviving, droppedExpired, droppedOverflow };
+  return {
+    queue: surviving,
+    droppedExpired,
+    droppedOverflow,
+    droppedSupersededSnapshots: coalesced.dropped,
+  };
 }
 
 /**
- * Selects up to maxBatch queued events for a single lane in strict FIFO order.
+ * Inserts an envelope into the queue ordered by monotonic seq.
+ */
+export function insertBySeq(queue: AttentionEnvelope[], envelope: AttentionEnvelope): void {
+  if (queue.length === 0 || queue[queue.length - 1]!.seq <= envelope.seq) {
+    queue.push(envelope);
+    return;
+  }
+  let idx = queue.length;
+  while (idx > 0 && queue[idx - 1]!.seq > envelope.seq) {
+    idx -= 1;
+  }
+  queue.splice(idx, 0, envelope);
+}
+
+/**
+ * Selects up to maxBatch queued events for a single lane in strict FIFO (seq) order.
  */
 export function selectLaneBatch(
   queue: readonly AttentionEnvelope[],

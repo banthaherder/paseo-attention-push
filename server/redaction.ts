@@ -6,14 +6,11 @@ export interface RedactionOptions {
 export interface PermissionSummaryInput {
   name?: string | null;
   kind?: string | null;
-  title?: string | null;
-  description?: string | null;
   input?: Record<string, unknown> | null;
 }
 
 export interface PermissionSummary {
   tool: string;
-  title: string;
   summary: string;
 }
 
@@ -61,33 +58,29 @@ export function sanitizeText(text: string, options: RedactionOptions): string {
 }
 
 /**
- * Builds a bounded, redacted summary from safe permission fields only:
- * tool name, title, description, or input.description.
- * Never reads input.command, detail, or raw input payloads.
+ * Builds a bounded, redacted summary strictly from tool name and `input.description`.
+ * Never reads `title`, `description`, `input.command`, `detail`, or raw `input` payloads,
+ * because providers such as Codex and ACP put raw shell commands inside `title` or `description`.
  */
 export function summarizePermission(
   request: PermissionSummaryInput,
   options: RedactionOptions,
 ): PermissionSummary {
   const tool = typeof request.name === "string" ? clampText(request.name, 80) : "";
-  const rawTitle = typeof request.title === "string" ? request.title : "";
-  const title = sanitizeText(rawTitle, options);
-
-  const safeDescription =
-    (typeof request.title === "string" && request.title.trim()) ||
-    (typeof request.description === "string" && request.description.trim()) ||
-    (request.input && typeof request.input.description === "string" && request.input.description.trim()) ||
-    "";
+  const inputDescription =
+    request.input && typeof request.input.description === "string"
+      ? request.input.description.trim()
+      : "";
 
   let rawSummary = "";
-  if (tool && safeDescription) {
-    rawSummary = safeDescription.toLowerCase().startsWith(tool.toLowerCase())
-      ? safeDescription
-      : `${tool}: ${safeDescription}`;
+  if (tool && inputDescription) {
+    rawSummary = inputDescription.toLowerCase().startsWith(tool.toLowerCase())
+      ? inputDescription
+      : `${tool}: ${inputDescription}`;
   } else if (tool) {
     rawSummary = tool;
-  } else if (safeDescription) {
-    rawSummary = safeDescription;
+  } else if (inputDescription) {
+    rawSummary = inputDescription;
   } else if (typeof request.kind === "string" && request.kind.trim()) {
     rawSummary = request.kind.trim();
   } else {
@@ -96,7 +89,6 @@ export function summarizePermission(
 
   return {
     tool,
-    title,
     summary: sanitizeText(rawSummary, options),
   };
 }

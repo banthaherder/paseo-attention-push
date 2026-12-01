@@ -3,7 +3,7 @@ import { access, mkdir, readFile, rename, stat, writeFile } from "node:fs/promis
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { LANE_PATTERN, PLUGIN_ID, type RetrySettings } from "../shared/settings.ts";
-import { pruneQueue, removeDelivered, type AttentionEnvelope } from "./queue.ts";
+import { insertBySeq, pruneQueue, removeDelivered, type AttentionEnvelope } from "./queue.ts";
 
 export interface CachedAgentRecord {
   lane: string;
@@ -88,26 +88,55 @@ function emptyState(): StoredState {
   };
 }
 
+function formatSaveError(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code ? `${code}: ${error.message}` : error.message;
+  }
+  return String(error);
+}
+
+export interface StoreWriteHooks {
+  writeFile?: typeof writeFile;
+  rename?: typeof rename;
+  mkdir?: typeof mkdir;
+  onSaveError?: (message: string) => void;
+}
+
 export class Store {
   readonly dir: string;
   state: StoredState;
   private chain: Promise<void> = Promise.resolve();
   private readonly statePath: string;
+  private closed = false;
+  private dirty = false;
+  private readonly fsWriteFile: typeof writeFile;
+  private readonly fsRename: typeof rename;
+  private readonly fsMkdir: typeof mkdir;
+  private readonly onSaveError: (message: string) => void;
 
-  private constructor(dir: string, state: StoredState) {
+  private constructor(dir: string, state: StoredState, hooks: StoreWriteHooks = {}) {
     this.dir = dir;
     this.state = state;
     this.statePath = join(dir, "state.json");
+    this.fsWriteFile = hooks.writeFile ?? writeFile;
+    this.fsRename = hooks.rename ?? rename;
+    this.fsMkdir = hooks.mkdir ?? mkdir;
+    this.onSaveError =
+      hooks.onSaveError ?? ((message) => console.error(`[paseo-attention-push] state save failed: ${message}`));
   }
 
-  static async open(dir = defaultDataDir()): Promise<Store> {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+  static async open(dir = defaultDataDir(), hooks: StoreWriteHooks = {}): Promise<Store> {
+    const mk = hooks.mkdir ?? mkdir;
+    await mk(dir, { recursive: true, mode: 0o700 });
     const path = join(dir, "state.json");
     let state: StoredState;
     try {
       const parsed = JSON.parse(await readFile(path, "utf8")) as Partial<StoredState>;
-      const validInstall = typeof parsed.install === "string" && parsed.install.trim() ? parsed.install.trim() : createInstallId();
-      const validSeq = typeof parsed.seq === "number" && Number.isSafeInteger(parsed.seq) && parsed.seq >= 0 ? parsed.seq : 0;
+      const validInstall =
+        typeof parsed.install === "string" && parsed.install.trim() ? parsed.install.trim() : createInstallId();
+      const validSeq =
+        typeof parsed.seq === "number" && Number.isSafeInteger(parsed.seq) && parsed.seq >= 0 ? parsed.seq : 0;
       const validQueue = Array.isArray(parsed.queue) ? parsed.queue : [];
       const validAgents =
         parsed.agents && typeof parsed.agents === "object" && !Array.isArray(parsed.agents)
@@ -126,42 +155,73 @@ export class Store {
       }
       state = emptyState();
     }
-    const store = new Store(dir, state);
+    const store = new Store(dir, state, hooks);
     await store.save();
     return store;
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   nextSeq(): number {
     this.state.seq += 1;
+    this.dirty = true;
     return this.state.seq;
   }
 
-  enqueue(envelope: AttentionEnvelope, limits: RetrySettings, nowMs = Date.now()): { droppedExpired: number; droppedOverflow: number } {
-    this.state.queue.push(envelope);
+  enqueue(
+    envelope: AttentionEnvelope,
+    limits: RetrySettings,
+    nowMs = Date.now(),
+  ): { droppedExpired: number; droppedOverflow: number; droppedSupersededSnapshots: number } {
+    if (this.closed) {
+      return { droppedExpired: 0, droppedOverflow: 0, droppedSupersededSnapshots: 0 };
+    }
+    insertBySeq(this.state.queue, envelope);
     const pruned = pruneQueue(this.state.queue, limits, nowMs);
     this.state.queue = pruned.queue;
-    void this.save();
-    return { droppedExpired: pruned.droppedExpired, droppedOverflow: pruned.droppedOverflow };
+    this.dirty = true;
+    this.saveBackground();
+    return {
+      droppedExpired: pruned.droppedExpired,
+      droppedOverflow: pruned.droppedOverflow,
+      droppedSupersededSnapshots: pruned.droppedSupersededSnapshots,
+    };
   }
 
-  prune(limits: RetrySettings, nowMs = Date.now()): { droppedExpired: number; droppedOverflow: number } {
-    const pruned = pruneQueue(this.state.queue, limits, nowMs);
-    if (pruned.droppedExpired > 0 || pruned.droppedOverflow > 0) {
-      this.state.queue = pruned.queue;
-      void this.save();
+  prune(
+    limits: RetrySettings,
+    nowMs = Date.now(),
+  ): { droppedExpired: number; droppedOverflow: number; droppedSupersededSnapshots: number } {
+    if (this.closed) {
+      return { droppedExpired: 0, droppedOverflow: 0, droppedSupersededSnapshots: 0 };
     }
-    return { droppedExpired: pruned.droppedExpired, droppedOverflow: pruned.droppedOverflow };
+    const pruned = pruneQueue(this.state.queue, limits, nowMs);
+    if (pruned.droppedExpired > 0 || pruned.droppedOverflow > 0 || pruned.droppedSupersededSnapshots > 0) {
+      this.state.queue = pruned.queue;
+      this.dirty = true;
+      this.saveBackground();
+    }
+    return {
+      droppedExpired: pruned.droppedExpired,
+      droppedOverflow: pruned.droppedOverflow,
+      droppedSupersededSnapshots: pruned.droppedSupersededSnapshots,
+    };
   }
 
   markDelivered(ids: ReadonlySet<string>): void {
+    if (this.closed) return;
     const before = this.state.queue.length;
     this.state.queue = removeDelivered(this.state.queue, ids);
     if (this.state.queue.length !== before) {
-      void this.save();
+      this.dirty = true;
+      this.saveBackground();
     }
   }
 
   rememberAgent(agentId: string, record: CachedAgentRecord): void {
+    if (this.closed) return;
     this.state.agents[agentId] = record;
     const entries = Object.entries(this.state.agents);
     if (entries.length > MAX_CACHED_AGENTS) {
@@ -169,7 +229,8 @@ export class Store {
       const keep = entries.slice(entries.length - MAX_CACHED_AGENTS);
       this.state.agents = Object.fromEntries(keep);
     }
-    void this.save();
+    this.dirty = true;
+    this.saveBackground();
   }
 
   getAgent(agentId: string): CachedAgentRecord | undefined {
@@ -177,9 +238,11 @@ export class Store {
   }
 
   forgetAgent(agentId: string): void {
+    if (this.closed) return;
     if (agentId in this.state.agents) {
       delete this.state.agents[agentId];
-      void this.save();
+      this.dirty = true;
+      this.saveBackground();
     }
   }
 
@@ -188,6 +251,7 @@ export class Store {
   }
 
   forgetWorkspace(workspaceId: string): void {
+    if (this.closed) return;
     let changed = false;
     for (const [id, rec] of Object.entries(this.state.agents)) {
       if (rec.workspaceId === workspaceId) {
@@ -195,23 +259,62 @@ export class Store {
         changed = true;
       }
     }
-    if (changed) void this.save();
+    if (changed) {
+      this.dirty = true;
+      this.saveBackground();
+    }
   }
 
-  /** Serialized atomic write with mode 0600. */
+  private saveBackground(): void {
+    this.save().catch((error) => {
+      this.onSaveError(formatSaveError(error));
+    });
+  }
+
+  /** Serialized atomic write with mode 0600. No-op after close(). */
   save(): Promise<void> {
-    this.chain = this.chain
+    if (this.closed) return Promise.resolve();
+    const next = this.chain
       .catch(() => undefined)
       .then(async () => {
-        await mkdir(this.dir, { recursive: true, mode: 0o700 });
+        if (this.closed) return;
+        await this.fsMkdir(this.dir, { recursive: true, mode: 0o700 });
+        if (this.closed) return;
+        const payload = `${JSON.stringify(this.state, null, 1)}\n`;
         const tmp = `${this.statePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-        await writeFile(tmp, `${JSON.stringify(this.state, null, 1)}\n`, { mode: 0o600 });
-        await rename(tmp, this.statePath);
+        await this.fsWriteFile(tmp, payload, { mode: 0o600 });
+        if (this.closed) return;
+        await this.fsRename(tmp, this.statePath);
+        this.dirty = false;
       });
-    return this.chain;
+    this.chain = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Ensures latest state (including seq) is durably written before returning. */
+  async persistNow(): Promise<void> {
+    if (this.closed) return;
+    if (this.dirty) {
+      await this.save();
+    } else {
+      await this.chain;
+    }
   }
 
   flush(): Promise<void> {
     return this.chain.catch(() => undefined);
+  }
+
+  /** Flushes in-flight writes, then disables all further writes from this Store instance. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    if (this.dirty) {
+      await this.save().catch((error) => {
+        this.onSaveError(formatSaveError(error));
+      });
+    } else {
+      await this.flush();
+    }
+    this.closed = true;
   }
 }

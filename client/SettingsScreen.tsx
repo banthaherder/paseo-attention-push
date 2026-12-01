@@ -166,12 +166,21 @@ export function AttentionPushSettingsScreen() {
           />
           <SettingsInput
             label="Endpoint URL"
-            hint="Base http:// or https:// URL. Events post to <endpoint>/api/ingest/<lane>/events."
+            hint="Base https:// URL (http:// allowed for loopback unless insecure HTTP is enabled)."
             error={saveError}
             initialValue={values.endpoint}
             placeholder="https://events.example.com"
             disabled={saving}
             onChangeText={setEndpointDraft}
+          />
+          <SettingsSwitch
+            label="Allow insecure HTTP"
+            hint="Permit http:// endpoints on non-loopback hosts (tokens travel in clear text)."
+            value={values.allowInsecureHttp}
+            disabled={saving}
+            onValueChange={(allowInsecureHttp) =>
+              void saveNext({ ...values, allowInsecureHttp }, "Updated HTTP policy")
+            }
           />
           <SettingsAction
             label={endpointDirty ? "Unsaved endpoint change" : "Endpoint saved"}

@@ -1,8 +1,9 @@
-import { LANE_PATTERN } from "../shared/settings.ts";
+import { LANE_PATTERN, validateEndpointUrl } from "../shared/settings.ts";
 import type { AttentionEnvelope } from "./queue.ts";
 
 export interface PostBatchInput {
   endpoint: string;
+  allowInsecureHttp?: boolean;
   lane: string;
   token: string;
   events: readonly AttentionEnvelope[];
@@ -15,17 +16,19 @@ export type PostBatchResult =
   | { ok: true; accepted: number; duplicate: number }
   | { ok: false; retryable: boolean; splitBatch?: boolean; status: number | null; error: string };
 
-export function buildIngestUrl(endpoint: string, lane: string): string {
+export function buildIngestUrl(endpoint: string, lane: string, allowInsecureHttp = false): string {
   if (!LANE_PATTERN.test(lane)) {
     throw new Error(`Invalid lane name: ${lane}`);
   }
-  const parsed = new URL(endpoint.trim());
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Endpoint must use http:// or https://");
+  const err = validateEndpointUrl(endpoint, allowInsecureHttp);
+  if (err) {
+    throw new Error(err);
   }
-  if (parsed.username || parsed.password) {
-    throw new Error("Endpoint must not include credentials");
+  const trimmed = endpoint.trim();
+  if (!trimmed) {
+    throw new Error("Endpoint is empty");
   }
+  const parsed = new URL(trimmed);
   const basePath = parsed.pathname.replace(/\/+$/, "");
   parsed.pathname = `${basePath}/api/ingest/${lane}/events`;
   parsed.search = "";
@@ -41,7 +44,7 @@ function scrubToken(message: string, token: string): string {
 export async function postEventsBatch(input: PostBatchInput): Promise<PostBatchResult> {
   let url: string;
   try {
-    url = buildIngestUrl(input.endpoint, input.lane);
+    url = buildIngestUrl(input.endpoint, input.lane, Boolean(input.allowInsecureHttp));
   } catch (error) {
     return {
       ok: false,

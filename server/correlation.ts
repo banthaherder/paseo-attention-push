@@ -1,4 +1,5 @@
 import type { CorrelationSettings } from "../shared/settings.ts";
+import { sanitizeCorrelationValue, sanitizeIdentifier } from "./redaction.ts";
 
 export interface CorrelationMatch {
   key: string | null;
@@ -11,7 +12,7 @@ export interface TurnFooter {
   needsYou?: string;
 }
 
-const HUB_EXECUTION_RE = /^Hub execution:\s*(\S+)/m;
+const HUB_EXECUTION_RE = /^Hub execution:\s*(\S+)\s*$/m;
 const STATUS_LINE_RE = /^STATUS:\s*(.+)$/gm;
 const NEEDS_YOU_LINE_RE = /^NEEDS YOU:\s*(.+)$/gm;
 
@@ -32,10 +33,10 @@ export function parseMessageHeaders(
   text: string,
   correlation: CorrelationSettings,
 ): CorrelationMatch {
-  const key = matchPattern(text, correlation.ticket);
-  const dispatch = matchPattern(text, correlation.dispatch);
+  const key = sanitizeCorrelationValue(matchPattern(text, correlation.ticket), "key");
+  const dispatch = sanitizeCorrelationValue(matchPattern(text, correlation.dispatch), "id");
   const hubMatch = text.match(HUB_EXECUTION_RE);
-  const hubExecution = hubMatch?.[1]?.trim() || null;
+  const hubExecution = sanitizeCorrelationValue(hubMatch?.[1]?.trim() || null, "id");
   return { key, dispatch, hubExecution };
 }
 
@@ -78,7 +79,7 @@ export function parseTurnFooter(text: string): TurnFooter {
   const out: TurnFooter = {};
   const rawStatus = lastCapture(text, STATUS_LINE_RE);
   if (rawStatus) {
-    const firstWord = rawStatus.split(/\s+/)[0]?.toLowerCase() ?? "";
+    const firstWord = sanitizeIdentifier(rawStatus.split(/\s+/)[0] ?? "", "").toLowerCase();
     if (firstWord) out.status = firstWord;
   }
   const rawNeedsYou = lastCapture(text, NEEDS_YOU_LINE_RE);

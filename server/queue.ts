@@ -32,32 +32,194 @@ export interface PruneResult {
   droppedSupersededSnapshots: number;
 }
 
+interface SnapshotAgentLike {
+  id?: unknown;
+  workspaceId?: unknown;
+  key?: unknown;
+  dispatch?: unknown;
+  pending?: unknown;
+  pendingDetails?: unknown;
+}
+
+function canonicalSnapshotEntrySig(entry: SnapshotAgentLike): string {
+  const pending = Array.isArray(entry.pending)
+    ? entry.pending.map((r) => String(r ?? "").trim()).filter(Boolean).sort()
+    : [];
+  const rawDetails = Array.isArray(entry.pendingDetails) ? entry.pendingDetails : [];
+  const details = rawDetails
+    .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object"))
+    .map((d) => ({
+      requestId: String(d.requestId ?? "").trim(),
+      kind: String(d.kind ?? "tool").trim(),
+      tool: String(d.tool ?? "").trim(),
+      summary: String(d.summary ?? "").trim(),
+    }))
+    .sort((a, b) => a.requestId.localeCompare(b.requestId));
+
+  return JSON.stringify({
+    id: typeof entry.id === "string" ? entry.id.trim() : "",
+    workspaceId: typeof entry.workspaceId === "string" ? entry.workspaceId.trim() : null,
+    key: typeof entry.key === "string" ? entry.key.trim() : "",
+    dispatch: typeof entry.dispatch === "string" ? entry.dispatch.trim() : "",
+    pending,
+    details,
+  });
+}
+
+function snapshotAgentsMap(envelope: AttentionEnvelope): Map<string, string> {
+  const map = new Map<string, string>();
+  const rawAgents = envelope.data?.agents;
+  if (!Array.isArray(rawAgents)) return map;
+  for (const item of rawAgents) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as SnapshotAgentLike;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!id) continue;
+    map.set(id, canonicalSnapshotEntrySig(entry));
+  }
+  return map;
+}
+
+function envelopeTimeMs(at: string): number {
+  const parsed = Date.parse(at);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 /**
- * Keeps only the newest (highest-seq) unsent snapshot per lane so repeated periodic snapshots
- * cannot crowd out real events during a long outage.
+ * Losslessly drops provably redundant unsent snapshots per (lane, install) without ever
+ * changing what `fold()` concludes:
+ * - An empty snapshot (`agents: []`) is dropped whenever a newer snapshot for the same
+ *   (lane, install) with `at >= S.at` exists in the queue.
+ * - A non-empty snapshot `S` is dropped ONLY when (1) every agent entry in `S` was already
+ *   identically established by a kept earlier snapshot with zero intervening non-snapshot
+ *   events, AND (2) a newer snapshot after `S` with zero intervening non-snapshot events and
+ *   `at >= S.at` also covers every agent entry in `S` identically.
+ *
+ * This preserves partial-snapshot clears when a later read fails, never copies old entries
+ * into a newer seq, preserves first-observed `since`/`changedAt`, and still collapses long
+ * outage snapshot floods to at most 1 (empty) or 2 (anchor + newest) snapshots per steady state.
  */
 export function coalesceLaneSnapshots(queue: readonly AttentionEnvelope[]): {
   queue: AttentionEnvelope[];
   dropped: number;
 } {
-  const newestSeqByLane = new Map<string, number>();
-  for (const item of queue) {
-    if (item.kind !== "snapshot") continue;
-    const prev = newestSeqByLane.get(item.lane);
-    if (prev === undefined || item.seq > prev) {
-      newestSeqByLane.set(item.lane, item.seq);
+  // Group queue indices by (lane, install) stream, sorted by ascending seq.
+  const streams = new Map<string, number[]>();
+  for (let i = 0; i < queue.length; i += 1) {
+    const item = queue[i]!;
+    const key = `${item.lane}\0${item.install}`;
+    let list = streams.get(key);
+    if (!list) {
+      list = [];
+      streams.set(key, list);
+    }
+    list.push(i);
+  }
+
+  const droppedIndices = new Set<number>();
+
+  for (const indices of streams.values()) {
+    indices.sort((a, b) => queue[a]!.seq - queue[b]!.seq);
+
+    // Precompute snapshot agent maps and max snapshot timestamp from the right.
+    const snapMaps = new Map<number, Map<string, string>>();
+    for (const idx of indices) {
+      if (queue[idx]!.kind === "snapshot") {
+        snapMaps.set(idx, snapshotAgentsMap(queue[idx]!));
+      }
+    }
+
+    // For each position p in `indices`, track whether a later snapshot with >= timestamp exists.
+    const maxFutureSnapTime = new Array<number>(indices.length).fill(-Infinity);
+    let maxSnapSoFar = -Infinity;
+    for (let p = indices.length - 1; p >= 0; p -= 1) {
+      maxFutureSnapTime[p] = maxSnapSoFar;
+      const ev = queue[indices[p]!]!;
+      if (ev.kind === "snapshot") {
+        maxSnapSoFar = Math.max(maxSnapSoFar, envelopeTimeMs(ev.at));
+      }
+    }
+
+    // For each contiguous run of snapshots (no intervening non-snapshot events), precompute
+    // the union of agent entries covered identically by later snapshots in that run (with >= time).
+    // Walk left-to-right maintaining `anchored`: agent entries already applied by a kept earlier snapshot
+    // in the current run (cleared whenever any non-snapshot event occurs in this stream).
+    const anchored = new Map<string, string>();
+
+    for (let p = 0; p < indices.length; p += 1) {
+      const idx = indices[p]!;
+      const ev = queue[idx]!;
+      if (ev.kind !== "snapshot") {
+        anchored.clear();
+        continue;
+      }
+
+      const evTime = envelopeTimeMs(ev.at);
+      const agents = snapMaps.get(idx)!;
+
+      // Case 1: Empty snapshot (`agents: []`) has no per-agent effects; drop if any later snapshot exists.
+      if (agents.size === 0) {
+        if (maxFutureSnapTime[p]! >= evTime) {
+          droppedIndices.add(idx);
+          continue;
+        }
+        continue;
+      }
+
+      // Case 2: Non-empty snapshot — drop only if every agent entry is already identically anchored
+      // AND a later snapshot in the same contiguous run (before the next non-snapshot event)
+      // with `at >= ev.at` also covers every agent entry identically.
+      let allAnchored = true;
+      for (const [agentId, sig] of agents) {
+        if (anchored.get(agentId) !== sig) {
+          allAnchored = false;
+          break;
+        }
+      }
+
+      if (allAnchored) {
+        let coveredByLater = false;
+        for (let q = p + 1; q < indices.length; q += 1) {
+          const laterIdx = indices[q]!;
+          const laterEv = queue[laterIdx]!;
+          if (laterEv.kind !== "snapshot") break;
+          if (envelopeTimeMs(laterEv.at) < evTime) continue;
+          const laterAgents = snapMaps.get(laterIdx)!;
+          let matchesAll = true;
+          for (const [agentId, sig] of agents) {
+            if (laterAgents.get(agentId) !== sig) {
+              matchesAll = false;
+              break;
+            }
+          }
+          if (matchesAll) {
+            coveredByLater = true;
+            break;
+          }
+        }
+        if (coveredByLater) {
+          droppedIndices.add(idx);
+          continue;
+        }
+      }
+
+      // Kept: record all agent entries from this snapshot as anchored for this contiguous run.
+      for (const [agentId, sig] of agents) {
+        anchored.set(agentId, sig);
+      }
     }
   }
-  let dropped = 0;
+
+  if (droppedIndices.size === 0) {
+    return { queue: [...queue], dropped: 0 };
+  }
   const kept: AttentionEnvelope[] = [];
-  for (const item of queue) {
-    if (item.kind === "snapshot" && item.seq !== newestSeqByLane.get(item.lane)) {
-      dropped += 1;
-      continue;
+  for (let i = 0; i < queue.length; i += 1) {
+    if (!droppedIndices.has(i)) {
+      kept.push(queue[i]!);
     }
-    kept.push(item);
   }
-  return { queue: kept, dropped };
+  return { queue: kept, dropped: droppedIndices.size };
 }
 
 /**

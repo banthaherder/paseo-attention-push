@@ -2,7 +2,12 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
-import type { PermissionSummaryInput } from "./redaction.ts";
+import {
+  sanitizeAgentStatus,
+  sanitizeIdentifier,
+  sanitizeRequestId,
+  type PermissionSummaryInput,
+} from "./redaction.ts";
 import { expandHome } from "./routes.ts";
 
 export interface CliAgentListItem {
@@ -72,7 +77,7 @@ export async function listAgentsViaCli(
     items.push({
       id,
       cwd: expandHome(rawCwd),
-      status: strField(rec, "status", "Status") || "unknown",
+      status: sanitizeAgentStatus(strField(rec, "status", "Status")),
       background: Boolean(rec.background ?? rec.Background),
       workspaceId: strField(rec, "workspaceId", "WorkspaceId") || null,
     });
@@ -80,17 +85,15 @@ export async function listAgentsViaCli(
   return items;
 }
 
-export async function inspectAgentViaCli(
-  agentId: string,
-  signal?: AbortSignal,
-): Promise<CliAgentInspect | null> {
-  const args = ["agent", "inspect", agentId, "--json", ...homeArgs()];
-  const { stdout } = await execCommand(findPaseoBinary(), args, { timeout: 10_000, signal });
+export function parseAgentInspectJson(
+  stdout: string,
+  fallbackAgentId: string,
+): CliAgentInspect | null {
   const parsed = JSON.parse(stdout) as Record<string, unknown> | null;
   if (!parsed || typeof parsed !== "object") return null;
-  const id = strField(parsed, "Id", "id") || agentId;
+  const id = strField(parsed, "Id", "id") || fallbackAgentId;
   const rawCwd = strField(parsed, "Cwd", "cwd");
-  const status = strField(parsed, "Status", "status") || "unknown";
+  const status = sanitizeAgentStatus(strField(parsed, "Status", "status"));
   const archived = Boolean(parsed.Archived ?? parsed.archived ?? parsed.ArchivedAt ?? parsed.archivedAt);
   const rawPending = (parsed.PendingPermissions ?? parsed.pendingPermissions) as unknown;
   const pendingPermissions: CliPendingPermission[] = [];
@@ -98,7 +101,9 @@ export async function inspectAgentViaCli(
     for (const item of rawPending) {
       if (!item || typeof item !== "object") continue;
       const p = item as Record<string, unknown>;
-      const reqId = strField(p, "id", "Id", "requestId", "RequestId");
+      const rawReqId = strField(p, "id", "Id", "requestId", "RequestId");
+      if (!rawReqId) continue;
+      const reqId = sanitizeRequestId(rawReqId);
       if (!reqId) continue;
       const rawInput = (p.input ?? p.Input) as Record<string, unknown> | null | undefined;
       // Copy only input.description; never copy title, description, command, or detail.
@@ -106,10 +111,12 @@ export async function inspectAgentViaCli(
         rawInput && typeof rawInput === "object" && typeof rawInput.description === "string"
           ? { description: rawInput.description }
           : null;
+      const safeKind = sanitizeIdentifier(strField(p, "kind", "Kind"), "tool");
+      const safeName = sanitizeIdentifier(strField(p, "name", "Name", "tool", "Tool"), safeKind);
       pendingPermissions.push({
         id: reqId,
-        name: strField(p, "name", "Name", "tool", "Tool") || null,
-        kind: strField(p, "kind", "Kind") || "tool",
+        name: safeName,
+        kind: safeKind,
         input: safeInput,
       });
     }
@@ -121,4 +128,13 @@ export async function inspectAgentViaCli(
     archived,
     pendingPermissions,
   };
+}
+
+export async function inspectAgentViaCli(
+  agentId: string,
+  signal?: AbortSignal,
+): Promise<CliAgentInspect | null> {
+  const args = ["agent", "inspect", agentId, "--json", ...homeArgs()];
+  const { stdout } = await execCommand(findPaseoBinary(), args, { timeout: 10_000, signal });
+  return parseAgentInspectJson(stdout, agentId);
 }

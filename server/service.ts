@@ -24,7 +24,18 @@ import {
   type AttentionEnvelope,
   type EventAgentRef,
 } from "./queue.ts";
-import { sanitizeText, summarizePermission, type PermissionSummaryInput } from "./redaction.ts";
+import {
+  sanitizeAgentStatus,
+  sanitizeBehavior,
+  sanitizeIdentifier,
+  sanitizeOutcome,
+  sanitizePermissionDetail,
+  sanitizeRequestId,
+  sanitizeText,
+  sanitizeTurnId,
+  type PermissionSummaryInput,
+  type SanitizedPermissionDetail,
+} from "./redaction.ts";
 import { configuredLanes, matchRoute } from "./routes.ts";
 import { readLaneToken, tokenFilePath, type Store } from "./store.ts";
 
@@ -82,12 +93,7 @@ interface SnapshotAgentEntry {
   dispatch?: string;
   status: string;
   pending: string[];
-  pendingDetails?: Array<{
-    requestId: string;
-    kind: string;
-    tool: string;
-    summary: string;
-  }>;
+  pendingDetails?: SanitizedPermissionDetail[];
 }
 
 type TimelinePage = {
@@ -121,9 +127,20 @@ type AgentRefSnapshot = {
   pendingPermissions?: Array<PermissionSummaryInput & { id: string }>;
 };
 
-function isDeadApiError(error: unknown): boolean {
+/**
+ * Matches only errors that indicate the cached PaseoApi handle or its daemon transport is dead,
+ * never ordinary domain or RPC errors (including messages mentioning a closed agent/workspace).
+ */
+export function isDeadApiError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /disposed|closed|disconnected|destroyed|connection lost/i.test(message);
+  return (
+    /\b(?:paseo\s+api|daemon\s+client|client|api|handle|transport|connection)\s+(?:is\s+)?(?:disposed|destroyed)\b/i.test(
+      message,
+    ) ||
+    /\b(?:daemon\s+client|client|transport|connection|socket|channel|rpc)\s+(?:is\s+)?closed\b/i.test(message) ||
+    /\b(?:transport\s+not\s+connected|connection\s+lost|client_closed|transport_closed)\b/i.test(message) ||
+    /\b(?:paseo\s+api|daemon\s+client|connection|transport)\s+(?:is\s+)?disconnected\b/i.test(message)
+  );
 }
 
 export class AttentionPushService {
@@ -375,7 +392,7 @@ export class AttentionPushService {
     const scope = await this.resolveAgentScope(agent, paseo, true);
     if (!scope || this.stopped) return;
 
-    const { tool, summary } = summarizePermission(request, {
+    const detail = sanitizePermissionDetail(request, {
       summaryMaxChars: this.settings.summaryMaxChars,
       redactPatterns: this.settings.redactPatterns,
     });
@@ -387,10 +404,10 @@ export class AttentionPushService {
       scope,
       agent: toAgentRef(agent),
       data: {
-        requestId: request.id,
-        kind: request.kind ?? "tool",
-        tool,
-        summary,
+        requestId: detail.requestId,
+        kind: detail.kind,
+        tool: detail.tool,
+        summary: detail.summary,
       },
     });
   }
@@ -418,8 +435,8 @@ export class AttentionPushService {
       scope,
       agent: toAgentRef(agent),
       data: {
-        requestId,
-        behavior,
+        requestId: sanitizeRequestId(requestId, this.settings.redactPatterns),
+        behavior: sanitizeBehavior(behavior),
       },
     });
   }
@@ -440,13 +457,14 @@ export class AttentionPushService {
     if (!scope || this.stopped) return;
 
     const data: Record<string, unknown> = {
-      turnId,
-      outcome: outcome.kind,
+      turnId: sanitizeTurnId(turnId, this.settings.redactPatterns),
+      outcome: sanitizeOutcome(outcome.kind),
     };
 
     if (turnId) {
       const footer = await this.readTurnFooter(paseo, agent.id, turnId);
-      if (footer.status) data.status = footer.status;
+      const safeStatus = sanitizeIdentifier(footer.status, "", this.settings.redactPatterns).toLowerCase();
+      if (safeStatus) data.status = safeStatus;
       if (footer.needsYou) {
         const cleaned = sanitizeText(footer.needsYou, {
           summaryMaxChars: this.settings.summaryMaxChars,
@@ -729,8 +747,11 @@ export class AttentionPushService {
         cursor = result.pageInfo.nextCursor;
       }
     } catch (error) {
-      this.dropPaseoApi(paseo, error);
-      return "api-dead";
+      if (isDeadApiError(error)) {
+        this.dropPaseoApi(paseo, error);
+        return "api-dead";
+      }
+      return "failed";
     }
 
     const redactionOpts = {
@@ -773,19 +794,17 @@ export class AttentionPushService {
       if (!scope) continue;
 
       const pendingRaw = Array.isArray(snap.pendingPermissions) ? snap.pendingPermissions : [];
-      const pending = pendingRaw.map((p) => p.id);
-      const pendingDetails = pendingRaw.map((p) => ({
-        requestId: p.id,
-        kind: p.kind ?? "tool",
-        ...summarizePermission(p, redactionOpts),
-      }));
+      const pendingDetails = pendingRaw
+        .map((p) => sanitizePermissionDetail(p, redactionOpts))
+        .filter((d) => Boolean(d.requestId));
+      const pending = pendingDetails.map((d) => d.requestId);
 
       byLane.get(scope.lane)?.push({
         id: snap.id,
         workspaceId: snap.workspaceId ?? agent.workspaceId ?? null,
         ...(scope.key ? { key: scope.key } : {}),
         ...(scope.dispatch ? { dispatch: scope.dispatch } : {}),
-        status: snap.status ?? "unknown",
+        status: sanitizeAgentStatus(snap.status),
         pending,
         ...(pendingDetails.length ? { pendingDetails } : {}),
       });
@@ -832,19 +851,17 @@ export class AttentionPushService {
       const hubExecution = cached?.hubExecution ?? null;
       if (this.settings.hubAgentsOnly && (!hubExecution || !key)) continue;
 
-      const pending = inspected.pendingPermissions.map((p) => p.id);
-      const pendingDetails = inspected.pendingPermissions.map((p) => ({
-        requestId: p.id,
-        kind: p.kind ?? "tool",
-        ...summarizePermission(p, redactionOpts),
-      }));
+      const pendingDetails = inspected.pendingPermissions
+        .map((p) => sanitizePermissionDetail(p, redactionOpts))
+        .filter((d) => Boolean(d.requestId));
+      const pending = pendingDetails.map((d) => d.requestId);
 
       byLane.get(route.lane)?.push({
         id: inspected.id,
         workspaceId: item.workspaceId ?? cached?.workspaceId ?? null,
         ...(key ? { key } : {}),
         ...(dispatch ? { dispatch } : {}),
-        status: inspected.status,
+        status: sanitizeAgentStatus(inspected.status),
         pending,
         ...(pendingDetails.length ? { pendingDetails } : {}),
       });

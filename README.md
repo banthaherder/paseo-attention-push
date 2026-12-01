@@ -128,7 +128,7 @@ Supported event kinds:
 - Never place tokens in plugin settings, because paired clients can read host settings.
 - Use `https://` for remote endpoints. Plain `http://` works on loopback (`localhost`, `127.0.0.0/8`, `::1`) or when `allowInsecureHttp` is `true`.
 - The plugin rejects `3xx` redirects and never logs bearer tokens.
-- Permission summaries use only the tool name and redacted `input.description`. The plugin never sends `title` or `description`.
+- Permission summaries use only a validated tool identifier (else `kind` or `tool`) and redacted `input.description`. The plugin never sends `title` or `description`.
 
 ## Develop
 

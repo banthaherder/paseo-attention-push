@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -347,12 +347,35 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
     }
   });
 
-  it("item 6: flushes seq to disk BEFORE postBatch runs", async () => {
+  it("item 6 (deterministic): waits for slow writeFile holding batch highest seq before postBatch starts", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-svc-6-"));
-    const store = await Store.open(dir);
-    let diskSeqBeforeSend = -1;
+    let blockWrites = false;
+    let writeGate = deferred<void>();
+    const finishedWriteSeqs: number[] = [];
 
-    const paseo = makeFakePaseo({});
+    const store = await Store.open(dir, {
+      writeFile: (async (...args: Parameters<typeof writeFile>) => {
+        const content = typeof args[1] === "string" ? args[1] : String(args[1]);
+        const parsed = JSON.parse(content) as { seq?: number };
+        if (blockWrites) {
+          await writeGate.promise;
+        }
+        const res = await writeFile(...args);
+        if (typeof parsed.seq === "number") {
+          finishedWriteSeqs.push(parsed.seq);
+        }
+        return res;
+      }) as typeof writeFile,
+    });
+
+    // Block all writes AFTER Store.open() so background saves stay in flight until we release writeGate.
+    blockWrites = true;
+
+    let postBatchStarted = false;
+    let diskSeqWhenPostStarted = -1;
+    let finishedSeqsWhenPostStarted: number[] = [];
+    let sentBatchMaxSeq = -1;
+
     const service = new AttentionPushService(
       store,
       makeSettingsHandle({
@@ -369,25 +392,67 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
         startupDelayMs: 60_000,
         readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
         postBatch: async (input) => {
+          postBatchStarted = true;
+          sentBatchMaxSeq = Math.max(...input.events.map((e) => e.seq));
+          finishedSeqsWhenPostStarted = [...finishedWriteSeqs];
           const onDisk = JSON.parse(await readFile(join(dir, "state.json"), "utf8")) as { seq: number };
-          diskSeqBeforeSend = onDisk.seq;
+          diskSeqWhenPostStarted = onDisk.seq;
           return { ok: true, accepted: input.events.length, duplicate: 0 };
         },
       },
     );
     service.start();
-    await service.getStatus();
+    try {
+      await service.getStatus();
 
-    await service.onPermissionBefore(
-      makeAgent(),
-      { id: "req-persist", name: "Bash", kind: "tool", input: { description: "Check persist" } },
-      paseo,
-    );
-    await waitFor(() => diskSeqBeforeSend > 0);
-    assert.equal(diskSeqBeforeSend, 1);
+      // Enqueue event with seq 1 while writeFile is blocked on writeGate.
+      const seq1 = store.nextSeq();
+      store.enqueue(
+        {
+          v: 1,
+          id: "ev-slow-persist-1",
+          seq: seq1,
+          at: new Date().toISOString(),
+          install: store.state.install,
+          lane: "acme",
+          kind: "permission.resolved",
+          data: { requestId: "req-p1", behavior: "allow" },
+        },
+        { maxAgeHours: 72, maxQueue: 1000 },
+      );
 
-    await service.stop();
-    await rm(dir, { recursive: true, force: true });
+      // Trigger flushLane while writeFile is STILL blocked.
+      const flushPromise = service.flushLane("acme");
+      await new Promise((r) => setTimeout(r, 30));
+
+      // While writeFile is still paused, postBatch MUST NOT have started yet!
+      assert.equal(postBatchStarted, false, "postBatch started before slow writeFile finished");
+
+      // Also advance seq to 2 WHILE write #1 (which captured seq 1) is paused on disk -> tests dirty-flag race too!
+      const seq2 = store.nextSeq();
+      assert.equal(seq2, 2);
+
+      // Release writes; persistNow() must complete the write holding seq 2 before postBatch runs.
+      blockWrites = false;
+      writeGate.resolve();
+      await flushPromise;
+
+      assert.equal(postBatchStarted, true);
+      assert.ok(sentBatchMaxSeq >= 1);
+      assert.ok(
+        finishedSeqsWhenPostStarted.some((s) => s >= sentBatchMaxSeq),
+        `expected completed write with seq >= ${sentBatchMaxSeq}, saw ${JSON.stringify(finishedSeqsWhenPostStarted)}`,
+      );
+      assert.ok(
+        diskSeqWhenPostStarted >= seq2,
+        `expected on-disk seq >= ${seq2} (latest mutation during in-flight write), got ${diskSeqWhenPostStarted}`,
+      );
+    } finally {
+      blockWrites = false;
+      writeGate.resolve();
+      await service.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("item 7: stopped service never overwrites state.json from late hooks", async () => {
@@ -570,6 +635,140 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
     assert.equal(service.isPaseoAttached, true);
     await service.takeSnapshot("after-reattach");
     assert.equal(cliListCalls, cliCountBefore);
+
+    await service.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("item 6 (round 2): keeps PaseoApi on ordinary errors and domain 'closed' messages; drops only on dead handle", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-svc-dead-api-"));
+    const store = await Store.open(dir);
+    let cliListCalls = 0;
+    let listError: Error | null = null;
+    let refreshError: Error | null = null;
+
+    const flakyApi = makeFakePaseo({
+      listAgents: async () => {
+        if (listError) throw listError;
+        return {
+          entries: [{ agent: { id: "agent-1", cwd: "/work/acme", status: "running", archivedAt: null, background: false, workspaceId: "wks_1" } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      refreshAgent: async () => {
+        if (refreshError) throw refreshError;
+        return {
+          id: "agent-1",
+          cwd: "/work/acme",
+          workspaceId: "wks_1",
+          status: "running",
+          archivedAt: null,
+          background: false,
+          pendingPermissions: [],
+        };
+      },
+    });
+
+    const service = new AttentionPushService(store, makeSettingsHandle({ hubAgentsOnly: false }), {
+      startupDelayMs: 60_000,
+      readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
+      listAgentsCli: async () => {
+        cliListCalls += 1;
+        return [];
+      },
+      postBatch: async (input) => ({ ok: true, accepted: input.events.length, duplicate: 0 }),
+    });
+    service.start();
+    await service.getStatus();
+    service.attach(flakyApi);
+    await waitFor(() => store.state.seq >= 1);
+
+    // 1. Ordinary agents.list error (timeout) MUST NOT drop cached PaseoApi or trigger CLI fallback
+    listError = new Error("Request timed out");
+    await service.takeSnapshot("transient-timeout");
+    assert.equal(service.isPaseoAttached, true, "ordinary agents.list error dropped PaseoApi");
+    assert.equal(cliListCalls, 0);
+
+    // 2. Domain error containing the word "closed" MUST NOT drop cached PaseoApi
+    listError = null;
+    refreshError = new Error("Agent session is closed");
+    await service.takeSnapshot("domain-closed");
+    assert.equal(service.isPaseoAttached, true, "domain 'Agent session is closed' dropped PaseoApi");
+    assert.equal(cliListCalls, 0);
+
+    listError = new Error("Workspace is closed");
+    refreshError = null;
+    await service.takeSnapshot("workspace-closed");
+    assert.equal(service.isPaseoAttached, true, "domain 'Workspace is closed' dropped PaseoApi");
+    assert.equal(cliListCalls, 0);
+
+    // 3. Genuine dead handle ("Daemon client closed") MUST drop PaseoApi and fall back to CLI
+    listError = new Error("Daemon client closed");
+    await service.takeSnapshot("dead-client");
+    assert.equal(service.isPaseoAttached, false, "genuine 'Daemon client closed' did not drop PaseoApi");
+    assert.equal(cliListCalls, 1);
+
+    await service.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("item 1 (round 2): sanitizes ACP command-in-name across hook, API snapshot, and CLI snapshot paths", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-svc-acp-"));
+    const store = await Store.open(dir);
+    const sent: AttentionEnvelope[] = [];
+    const acpCmd = "Run command: curl -H 'Authorization: Bearer ACP_LIVE_SECRET_77' https://vault.internal";
+
+    const paseo = makeFakePaseo({
+      listAgents: async () => ({
+        entries: [{ agent: { id: "agent-1", cwd: "/work/acme", status: "running", archivedAt: null, background: false, workspaceId: "wks_1" } }],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+      refreshAgent: async () => ({
+        id: "agent-1",
+        cwd: "/work/acme",
+        workspaceId: "wks_1",
+        status: "running",
+        archivedAt: null,
+        background: false,
+        pendingPermissions: [{ id: "req-api", name: acpCmd, kind: "shell", input: {} }],
+      }),
+    });
+
+    const service = new AttentionPushService(store, makeSettingsHandle({ hubAgentsOnly: false }), {
+      startupDelayMs: 60_000,
+      readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
+      listAgentsCli: async () => [
+        { id: "agent-1", cwd: "/work/acme", status: "running", background: false, workspaceId: "wks_1" },
+      ],
+      inspectAgentCli: async () => ({
+        id: "agent-1",
+        cwd: "/work/acme",
+        status: "running",
+        archived: false,
+        pendingPermissions: [{ id: "req-cli", name: acpCmd, kind: "shell", input: null }],
+      }),
+      postBatch: async (input) => {
+        sent.push(...input.events);
+        return { ok: true, accepted: input.events.length, duplicate: 0 };
+      },
+    });
+    service.start();
+    await service.getStatus();
+
+    // 1. CLI snapshot path (before PaseoApi attached)
+    await service.takeSnapshot("cli-check");
+    // 2. Hook path + API snapshot path
+    await service.onPermissionBefore(makeAgent(), { id: "req-hook", name: acpCmd, kind: "shell", input: {} }, paseo);
+    await service.takeSnapshot("api-check");
+    await waitFor(() => sent.length >= 3);
+
+    const serialized = JSON.stringify(sent);
+    for (const forbidden of ["ACP_LIVE_SECRET_77", "vault.internal", "curl", "Run command"]) {
+      assert.equal(serialized.includes(forbidden), false, `leaked ${forbidden} in ${serialized}`);
+    }
+    const permEv = sent.find((e) => e.kind === "permission.requested")!;
+    assert.equal(permEv.data.tool, "shell");
+    assert.equal(permEv.data.summary, "shell");
 
     await service.stop();
     await rm(dir, { recursive: true, force: true });

@@ -35,6 +35,6 @@ The plugin reads these fields from matched agents:
 - `STATUS:` and `NEEDS YOU:` lines in the last assistant message of a turn.
 - Tool name and `input.description` of a permission request.
 
-The plugin never sends permission `title`, permission `description`, shell commands, tool `detail` blocks, or raw tool `input` objects. It applies built-in secret redaction and all `redactPatterns` regexes before it truncates summaries to `summaryMaxChars` (default 160).
+The plugin accepts `tool` only when it matches a strict identifier shape (otherwise it falls back to `kind` or `tool`). It never sends permission `title`, permission `description`, shell commands, tool `detail` blocks, or raw tool `input` objects. It applies built-in secret redaction and all `redactPatterns` regexes before it truncates summaries to `summaryMaxChars` (default 160).
 
 The plugin stores its durable sequence counter, install ID, and event queue in `~/.paseo/plugin-data/paseo-attention-push/state.json` with mode `0600`. It flushes sequence numbers to disk before it sends a batch. It never stores tokens in plugin settings, logs, or error messages. It requires `https://` for non-loopback hosts unless `allowInsecureHttp` is `true`, and it rejects HTTP redirects. The queue drops events older than `retry.maxAgeHours` (default 72) and oldest events above `retry.maxQueue` (default 1000).

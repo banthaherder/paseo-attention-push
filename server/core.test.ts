@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { AttentionPushSettingsSchema, DEFAULT_CORRELATION, isLoopbackHost } from "../shared/settings.ts";
 import { findLatestCorrelation, parseMessageHeaders, parseTurnFooter } from "./correlation.ts";
 import { buildIngestUrl, postEventsBatch } from "./http.ts";
+import { parseAgentInspectJson } from "./paseo-cli.ts";
 import {
   backoffDelayMs,
   coalesceLaneSnapshots,
@@ -253,6 +254,102 @@ describe("permission summary and redaction", () => {
     assert.ok(result.summary.length <= 40);
     assert.equal(result.summary.includes("secret-cmd"), false);
   });
+
+  it("rejects non-identifier tool names (ACP title-as-name, spaces, missing, single-token secrets)", () => {
+    const opts = { summaryMaxChars: 160, redactPatterns: [] };
+
+    // ACP fallback puts title (a command with a secret) directly into request.name
+    const acpCmdName = summarizePermission(
+      {
+        name: "Run command: curl -H 'Authorization: Bearer acp_tok_9988776655' https://vault.internal",
+        kind: "shell",
+        input: { command: "curl https://vault.internal" },
+      },
+      opts,
+    );
+    assert.equal(acpCmdName.tool, "shell");
+    assert.equal(acpCmdName.summary, "shell");
+    assert.equal(acpCmdName.tool.includes("curl"), false);
+    assert.equal(acpCmdName.tool.includes("acp_tok"), false);
+    assert.equal(acpCmdName.summary.includes("vault.internal"), false);
+
+    // Missing name falls back to validated kind (or "tool" if kind is missing/invalid)
+    const missingName = summarizePermission({ name: undefined, kind: "file", input: {} }, opts);
+    assert.equal(missingName.tool, "file");
+    assert.equal(missingName.summary, "file");
+
+    const badKindAndName = summarizePermission(
+      { name: "bash -lc 'echo SECRET_123'", kind: "run shell SECRET_456", input: {} },
+      opts,
+    );
+    assert.equal(badKindAndName.tool, "tool");
+    assert.equal(badKindAndName.summary, "tool");
+    assert.equal(badKindAndName.summary.includes("SECRET"), false);
+
+    // Name with spaces is rejected even if benign-looking
+    const spacedName = summarizePermission({ name: "Run shell command", kind: "tool", input: {} }, opts);
+    assert.equal(spacedName.tool, "tool");
+    assert.equal(spacedName.summary, "tool");
+
+    // Single-token secret in name (no spaces, matches identifier chars) is still rejected
+    const secretTokenName = summarizePermission(
+      { name: "ghp_1234567890abcdef1234", kind: "tool", input: {} },
+      opts,
+    );
+    assert.equal(secretTokenName.tool, "tool");
+    assert.equal(secretTokenName.tool.includes("ghp_"), false);
+  });
+
+  it("sanitizes ACP command-in-tool payloads on the CLI fallback path too", () => {
+    const cliStdout = JSON.stringify({
+      Id: "agent-acp-1",
+      Cwd: "/work/acme",
+      Status: "running cmd CLI_SECRET_STATUS",
+      Archived: false,
+      PendingPermissions: [
+        {
+          id: "perm-acp-1",
+          tool: "Run command: curl -H 'Authorization: Bearer CLI_SECRET_TOKEN_99' https://secret.internal",
+          kind: "shell",
+          title: "Run command: echo CLI_SECRET_TITLE",
+          description: "echo CLI_SECRET_RAW_DESC",
+          input: {
+            command: "curl -H 'Authorization: Bearer CLI_SECRET_TOKEN_99' https://secret.internal",
+          },
+        },
+        {
+          id: "perm-acp-2",
+          tool: "Run shell command with spaces",
+          input: { description: "Run diagnostics with token=CLI_SECRET_INPUT_TOKEN" },
+        },
+      ],
+    });
+    const inspected = parseAgentInspectJson(cliStdout, "agent-acp-1");
+    assert.ok(inspected);
+    assert.equal(inspected.status, "unknown");
+    assert.equal(inspected.pendingPermissions.length, 2);
+    assert.equal(inspected.pendingPermissions[0]?.name, "shell");
+    assert.equal(inspected.pendingPermissions[1]?.name, "tool");
+    const serialized = JSON.stringify(inspected);
+    for (const secret of ["CLI_SECRET_STATUS", "CLI_SECRET_TOKEN_99", "CLI_SECRET_TITLE", "CLI_SECRET_RAW_DESC"]) {
+      assert.equal(serialized.includes(secret), false, `CLI inspect leaked ${secret}`);
+    }
+    const detail2 = summarizePermission(inspected.pendingPermissions[1]!, {
+      summaryMaxChars: 160,
+      redactPatterns: [],
+    });
+    assert.equal(detail2.tool, "tool");
+    assert.equal(detail2.summary.includes("CLI_SECRET_INPUT_TOKEN"), false);
+    assert.ok(detail2.summary.includes("[REDACTED]"));
+  });
+
+  it("rejects free text or secrets matched by custom correlation regexes", () => {
+    const parsed = parseMessageHeaders(
+      "Hub execution: exec with spaces\nTicket: curl -H Bearer secret\nDispatch: ghp_1234567890abcdef1234",
+      { ticket: "^Ticket:\\s*(.+)$", dispatch: "^Dispatch:\\s*(\\S+)$" },
+    );
+    assert.deepEqual(parsed, { key: null, dispatch: null, hubExecution: null });
+  });
 });
 
 describe("queue ordering, snapshot coalescing, batching, overflow, and backoff", () => {
@@ -295,6 +392,61 @@ describe("queue ordering, snapshot coalescing, batching, overflow, and backoff",
         ["beta", 7, "snapshot"],
       ],
     );
+  });
+
+  it("never drops an older partial snapshot whose agent was omitted from a newer snapshot after read failure", () => {
+    const queue: AttentionEnvelope[] = [
+      makeEnvelope(10, {
+        lane: "acme",
+        kind: "snapshot",
+        data: { agents: [{ id: "agent-X", workspaceId: "wks_1", key: "ACME-1", status: "running", pending: [] }] },
+      }),
+      makeEnvelope(20, {
+        lane: "acme",
+        kind: "snapshot",
+        data: { agents: [] }, // agent-X failed to read and was omitted
+      }),
+    ];
+    const coalesced = coalesceLaneSnapshots(queue);
+    assert.deepEqual(
+      coalesced.queue.map((e) => e.seq),
+      [10, 20],
+    );
+  });
+
+  it("collapses long floods of steady-state non-empty snapshots while preserving anchor and newest", () => {
+    const queue: AttentionEnvelope[] = [];
+    for (let i = 1; i <= 50; i += 1) {
+      queue.push(
+        makeEnvelope(i, {
+          at: new Date(Date.UTC(2026, 11, 1, 8, i, 0)).toISOString(),
+          lane: "acme",
+          kind: "snapshot",
+          data: {
+            agents: [
+              {
+                id: "agent-1",
+                workspaceId: "wks_1",
+                key: "ACME-1",
+                status: "running",
+                pending: ["req-1"],
+                pendingDetails: [{ requestId: "req-1", kind: "tool", tool: "Bash", summary: "Bash: Build" }],
+              },
+            ],
+          },
+        }),
+      );
+    }
+    const coalesced = coalesceLaneSnapshots(queue);
+    assert.equal(coalesced.dropped, 48);
+    assert.deepEqual(
+      coalesced.queue.map((e) => e.seq),
+      [1, 50],
+    );
+    // Coalescing is idempotent
+    const second = coalesceLaneSnapshots(coalesced.queue);
+    assert.equal(second.dropped, 0);
+    assert.deepEqual(second.queue, coalesced.queue);
   });
 
   it("drops events older than 72 hours and trims above 1000 events", () => {
@@ -361,6 +513,55 @@ describe("durable store, error safety, and token files", () => {
       assert.equal(store2.nextSeq(), 3);
       await store2.close();
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persistNow() writes mutations that happened while an earlier write was in flight", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-attn-gen-"));
+    let pauseNextWrite = false;
+    let releaseWrite!: () => void;
+    let writeEntered!: () => void;
+    const writeEnteredPromise = new Promise<void>((r) => {
+      writeEntered = r;
+    });
+    const writeGate = new Promise<void>((r) => {
+      releaseWrite = r;
+    });
+
+    try {
+      const store = await Store.open(dir, {
+        writeFile: (async (...args: Parameters<typeof writeFile>) => {
+          if (pauseNextWrite) {
+            pauseNextWrite = false;
+            writeEntered();
+            await writeGate;
+          }
+          return writeFile(...args);
+        }) as typeof writeFile,
+      });
+
+      pauseNextWrite = true;
+      const s1 = store.nextSeq();
+      const firstSave = store.save();
+      await writeEnteredPromise;
+
+      // Mutate seq to 2 AFTER write #1 already serialized seq 1 and BEFORE write #1 completes.
+      const s2 = store.nextSeq();
+      assert.equal(s1, 1);
+      assert.equal(s2, 2);
+
+      // Let write #1 finish (would have cleared a naive boolean dirty flag!).
+      releaseWrite();
+      await firstSave;
+
+      // persistNow() MUST notice persistedGen < mutationGen and flush seq 2 to disk.
+      await store.persistNow();
+      const onDisk = JSON.parse(await readFile(join(dir, "state.json"), "utf8")) as { seq: number };
+      assert.equal(onDisk.seq, 2);
+      await store.close();
+    } finally {
+      releaseWrite();
       await rm(dir, { recursive: true, force: true });
     }
   });

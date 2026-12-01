@@ -109,7 +109,8 @@ export class Store {
   private chain: Promise<void> = Promise.resolve();
   private readonly statePath: string;
   private closed = false;
-  private dirty = false;
+  private mutationGen = 0;
+  private persistedGen = 0;
   private readonly fsWriteFile: typeof writeFile;
   private readonly fsRename: typeof rename;
   private readonly fsMkdir: typeof mkdir;
@@ -166,7 +167,7 @@ export class Store {
 
   nextSeq(): number {
     this.state.seq += 1;
-    this.dirty = true;
+    this.mutationGen += 1;
     return this.state.seq;
   }
 
@@ -181,7 +182,7 @@ export class Store {
     insertBySeq(this.state.queue, envelope);
     const pruned = pruneQueue(this.state.queue, limits, nowMs);
     this.state.queue = pruned.queue;
-    this.dirty = true;
+    this.mutationGen += 1;
     this.saveBackground();
     return {
       droppedExpired: pruned.droppedExpired,
@@ -200,7 +201,7 @@ export class Store {
     const pruned = pruneQueue(this.state.queue, limits, nowMs);
     if (pruned.droppedExpired > 0 || pruned.droppedOverflow > 0 || pruned.droppedSupersededSnapshots > 0) {
       this.state.queue = pruned.queue;
-      this.dirty = true;
+      this.mutationGen += 1;
       this.saveBackground();
     }
     return {
@@ -215,7 +216,7 @@ export class Store {
     const before = this.state.queue.length;
     this.state.queue = removeDelivered(this.state.queue, ids);
     if (this.state.queue.length !== before) {
-      this.dirty = true;
+      this.mutationGen += 1;
       this.saveBackground();
     }
   }
@@ -229,7 +230,7 @@ export class Store {
       const keep = entries.slice(entries.length - MAX_CACHED_AGENTS);
       this.state.agents = Object.fromEntries(keep);
     }
-    this.dirty = true;
+    this.mutationGen += 1;
     this.saveBackground();
   }
 
@@ -241,7 +242,7 @@ export class Store {
     if (this.closed) return;
     if (agentId in this.state.agents) {
       delete this.state.agents[agentId];
-      this.dirty = true;
+      this.mutationGen += 1;
       this.saveBackground();
     }
   }
@@ -260,7 +261,7 @@ export class Store {
       }
     }
     if (changed) {
-      this.dirty = true;
+      this.mutationGen += 1;
       this.saveBackground();
     }
   }
@@ -280,24 +281,28 @@ export class Store {
         if (this.closed) return;
         await this.fsMkdir(this.dir, { recursive: true, mode: 0o700 });
         if (this.closed) return;
+        const snapshotGen = this.mutationGen;
         const payload = `${JSON.stringify(this.state, null, 1)}\n`;
         const tmp = `${this.statePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
         await this.fsWriteFile(tmp, payload, { mode: 0o600 });
         if (this.closed) return;
         await this.fsRename(tmp, this.statePath);
-        this.dirty = false;
+        this.persistedGen = Math.max(this.persistedGen, snapshotGen);
       });
     this.chain = next.catch(() => undefined);
     return next;
   }
 
-  /** Ensures latest state (including seq) is durably written before returning. */
+  /** Ensures every mutation up to this point (including seq) is durably written before returning. */
   async persistNow(): Promise<void> {
     if (this.closed) return;
-    if (this.dirty) {
-      await this.save();
-    } else {
+    const targetGen = this.mutationGen;
+    if (this.persistedGen >= targetGen) {
       await this.chain;
+      return;
+    }
+    while (!this.closed && this.persistedGen < targetGen) {
+      await this.save();
     }
   }
 
@@ -308,7 +313,7 @@ export class Store {
   /** Flushes in-flight writes, then disables all further writes from this Store instance. */
   async close(): Promise<void> {
     if (this.closed) return;
-    if (this.dirty) {
+    if (this.persistedGen < this.mutationGen) {
       await this.save().catch((error) => {
         this.onSaveError(formatSaveError(error));
       });

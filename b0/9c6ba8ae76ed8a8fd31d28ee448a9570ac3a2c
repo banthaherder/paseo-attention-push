@@ -1,0 +1,37 @@
+OVERVIEW.md
+  s_373f4771d455d3::t_a6ee9db90814ae 3,13-16,39,47
+README.md
+  s_373f4771d455d3::t_c71cdc6c91166f 3,16-17,83,124,126
+client/SettingsScreen.tsx
+  s_373f4771d455d3::t_75846f9946d1f4 35
+index.server.ts
+  s_373f4771d455d3::t_f3515a57d4ee06 45-46
+server/paseo-cli.ts
+  s_373f4771d455d3::t_72b23c8f9a30f8 30,99,131,136-154
+server/phase3.test.ts
+  s_373f4771d455d3::t_6636098a07f4a8 1-470
+server/service.test.ts
+  s_373f4771d455d3::t_678682cad777ed 202,249,314,386,473,543,821
+server/service.ts
+  s_373f4771d455d3::t_874223b62e77c2 16,18,20,42,104,108-110,168,379-384,386,390-407,624-656,760,766,773-774,777,807,811-878,883,914-916,973,990,1056,1070-1115,1207
+server/store.ts
+  s_373f4771d455d3::t_0d157cf77d34ed 19-35,42,46,107,166-169,176,273-301
+shared/settings.ts
+  s_373f4771d455d3::t_09f52bc3428157 11,20-23,93,117
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b09c6ba8ae76ed8a8fd31d28ee448a9570ac3a2c",
+  "prompts": {},
+  "sessions": {
+    "s_373f4771d455d3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_373f4771d455d3",
+        "model": "unknown"
+      },
+      "human_author": "banthaherder <25264303+banthaherder@users.noreply.github.com>"
+    }
+  }
+}

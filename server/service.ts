@@ -13,10 +13,11 @@ import {
   type AttentionEventKind,
   type AttentionPushSettings,
   type AttentionPushSettingsSchema,
+  type TurnStarter,
 } from "../shared/settings.ts";
-import { findLatestCorrelation, parseTurnFooter, type CorrelationMatch } from "./correlation.ts";
+import { findLatestCorrelation, parseMessageHeaders, parseTurnFooter, type CorrelationMatch } from "./correlation.ts";
 import { postEventsBatch } from "./http.ts";
-import { inspectAgentViaCli, listAgentsViaCli } from "./paseo-cli.ts";
+import { inspectAgentViaCli, isAgentNotFoundError, listAgentsViaCli } from "./paseo-cli.ts";
 import {
   backoffDelayMs,
   hasUnsentSnapshot,
@@ -38,7 +39,7 @@ import {
   type SanitizedPermissionDetail,
 } from "./redaction.ts";
 import { configuredLanes, matchRoute, outboundCwd } from "./routes.ts";
-import { readLaneToken, tokenFilePath, type Store } from "./store.ts";
+import { readLaneToken, tokenFilePath, type ReportedAgentRecord, type Store } from "./store.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type SettingsHandle = PluginSettings<typeof AttentionPushSettingsSchema>;
@@ -100,9 +101,12 @@ interface SnapshotAgentEntry {
 type TimelinePage = {
   entries?: Array<{
     turnId?: string | null;
-    item?: { type?: string; text?: string };
+    item?: { type?: string; text?: string; name?: string };
   }>;
 };
+
+/** An archive catch-up older than this uses the lookup time: the queue drops events older than `retry.maxAgeHours`. */
+const CATCH_UP_MAX_AGE_MS = 48 * 3_600_000;
 
 type AgentListPage = {
   entries: Array<{
@@ -161,6 +165,7 @@ export class AttentionPushService {
   private startupSnapshotInFlightOrDoneWithApi = false;
   private lastSnapshotAt: string | null = null;
   private readonly lanes = new Map<string, LaneDeliveryState>();
+  private readonly catchUpInFlight = new Set<string>();
 
   constructor(store: Store, settingsHandle: SettingsHandle, deps: Partial<ServiceDeps> = {}) {
     this.store = store;
@@ -371,12 +376,35 @@ export class AttentionPushService {
 
   // ---------------------------------------------------------------- hook handlers
 
-  async onTurnBefore(agent: PluginHookAgent, paseo: PaseoApi): Promise<void> {
+  /**
+   * A turn starts. Sends `turn.started` with what sent the message that started it (`startedBy`) and that message's own
+   * Dispatch line, so the receiver can tell a turn that it sent from one that started elsewhere (a message typed in
+   * Paseo, another agent, a run it did not send). Never sends the message text.
+   */
+  async onTurnBefore(agent: PluginHookAgent, turnId: string | null, paseo: PaseoApi): Promise<void> {
     this.attach(paseo);
+    const slot = this.reserveEventSlot("turn.started", agent);
     await this.settingsReady;
     if (this.stopped || !this.isActive()) return;
     // Populate correlation cache early so permission and archive hooks always have it.
-    await this.resolveAgentScope(agent, paseo, true);
+    const scope = await this.resolveAgentScope(agent, paseo, true);
+    if (!slot || !scope || this.stopped || !this.settings.events["turn.started"]) return;
+
+    const start = await this.readTurnStart(paseo, agent.id, turnId);
+    if (this.stopped) return;
+    this.enqueueEvent({
+      seq: slot.seq,
+      at: slot.at,
+      lane: scope.lane,
+      kind: "turn.started",
+      scope,
+      agent: toAgentRef(agent),
+      data: {
+        turnId: sanitizeTurnId(turnId, this.settings.redactPatterns),
+        startedBy: start.startedBy,
+        ...(start.dispatch ? { dispatch: start.dispatch } : {}),
+      },
+    });
   }
 
   async onPermissionBefore(
@@ -593,6 +621,39 @@ export class AttentionPushService {
     }
   }
 
+  /**
+   * The message that started the turn is the timeline entry with the same `turnId`: a `user_message` (with the Hub
+   * header lines when Hub sent it) or an `agent_message` tool call (another agent sent it). Only header values that pass
+   * the correlation patterns leave the plugin.
+   */
+  private async readTurnStart(
+    paseo: PaseoApi,
+    agentId: string,
+    turnId: string | null,
+  ): Promise<{ startedBy: TurnStarter; dispatch: string | null }> {
+    if (!turnId) return { startedBy: "unknown", dispatch: null };
+    try {
+      const page = (await paseo.agents.ref(agentId).timeline.refetch({
+        direction: "tail",
+        limit: 1,
+        wholeTurns: true,
+      })) as TimelinePage;
+      const entries = (page.entries ?? []).filter((entry) => entry.turnId === turnId);
+      const message = entries.find((entry) => entry.item?.type === "user_message" && typeof entry.item.text === "string");
+      if (message) {
+        const headers = parseMessageHeaders(message.item!.text!, this.settings.correlation);
+        return headers.hubExecution ? { startedBy: "hub", dispatch: headers.dispatch } : { startedBy: "user", dispatch: null };
+      }
+      if (entries.some((entry) => entry.item?.type === "tool_call" && entry.item.name === "agent_message")) {
+        return { startedBy: "agent", dispatch: null };
+      }
+      return { startedBy: "unknown", dispatch: null };
+    } catch (error) {
+      if (isDeadApiError(error)) this.dropPaseoApi(paseo, error);
+      return { startedBy: "unknown", dispatch: null };
+    }
+  }
+
   private async resolveAgentScope(
     agent: Pick<PluginHookAgent, "id" | "cwd" | "workspaceId" | "background">,
     paseo: PaseoApi | null,
@@ -696,22 +757,24 @@ export class AttentionPushService {
     const targetSet = new Set(targetLanes);
     const byLane = new Map<string, SnapshotAgentEntry[]>();
     for (const lane of targetLanes) byLane.set(lane, []);
+    const liveIds = new Set<string>();
 
     let collected = false;
     let usedApi = false;
     const api = this.paseo;
     if (api) {
-      const apiOutcome = await this.collectSnapshotViaApi(api, targetSet, byLane);
+      const apiOutcome = await this.collectSnapshotViaApi(api, targetSet, byLane, liveIds);
       if (apiOutcome === "ok") {
         collected = true;
         usedApi = true;
       } else if (apiOutcome === "api-dead") {
         // Drop dead PaseoApi and fall back immediately to CLI for this snapshot.
         for (const lane of targetLanes) byLane.set(lane, []);
-        collected = await this.collectSnapshotViaCli(targetSet, byLane);
+        liveIds.clear();
+        collected = await this.collectSnapshotViaCli(targetSet, byLane, liveIds);
       }
     } else {
-      collected = await this.collectSnapshotViaCli(targetSet, byLane);
+      collected = await this.collectSnapshotViaCli(targetSet, byLane, liveIds);
     }
 
     if (this.stopped) return 0;
@@ -741,13 +804,83 @@ export class AttentionPushService {
       queued += 1;
     }
     console.log(`[paseo-attention-push] queued ${reason} snapshot for ${targetLanes.join(", ")}`);
+    await this.catchUpArchives(targetSet, liveIds, usedApi ? api : null);
     return queued;
+  }
+
+  /**
+   * The archive catch-up. Each agent that this install reported with a pending request and that the listing no longer
+   * shows is looked up on its own. When it is archived or gone, the plugin sends the `agent.archived` event that the
+   * receiver did not get (a lost hook, a disabled plugin, a full queue). Its seq is reserved before the lookup, so it
+   * can only remove older requests. A failed lookup sends nothing; the next snapshot tries again.
+   */
+  private async catchUpArchives(lanes: ReadonlySet<string>, liveIds: ReadonlySet<string>, api: PaseoApi | null): Promise<void> {
+    const queuedArchives = new Set(
+      this.store.state.queue.filter((e) => e.kind === "agent.archived" && e.agent?.id).map((e) => e.agent!.id),
+    );
+    const missing = this.store
+      .reportedAgents()
+      .filter(([id, rec]) => lanes.has(rec.lane) && !liveIds.has(id) && !queuedArchives.has(id) && !this.catchUpInFlight.has(id));
+    for (const [id, rec] of missing) {
+      if (this.stopped || this.store.isClosed || !this.isActive() || !this.settings.events["agent.archived"]) return;
+      this.catchUpInFlight.add(id);
+      try {
+        const seq = this.store.nextSeq();
+        const found = await this.lookUpArchive(id, api);
+        if (this.stopped || found === "live" || found === "unknown") continue;
+        this.enqueueCatchUp(id, rec, seq, found === "gone" ? null : found.archivedAt);
+      } finally {
+        this.catchUpInFlight.delete(id);
+      }
+    }
+  }
+
+  private async lookUpArchive(
+    agentId: string,
+    api: PaseoApi | null,
+  ): Promise<"live" | "gone" | "unknown" | { archivedAt: string | null }> {
+    if (api) {
+      try {
+        const result = await api.agents.ref(agentId).refresh();
+        if (!result) return "gone";
+        return result.agent.archivedAt ? { archivedAt: String(result.agent.archivedAt) } : "live";
+      } catch (error) {
+        if (isDeadApiError(error)) this.dropPaseoApi(api, error);
+        return "unknown";
+      }
+    }
+    try {
+      const inspected = await this.deps.inspectAgentCli(agentId, this.stopController.signal);
+      if (!inspected) return "unknown";
+      return inspected.archived ? { archivedAt: inspected.archivedAt } : "live";
+    } catch (error) {
+      return isAgentNotFoundError(error) ? "gone" : "unknown";
+    }
+  }
+
+  private enqueueCatchUp(agentId: string, rec: ReportedAgentRecord, seq: number, archivedAt: string | null): void {
+    const nowMs = this.deps.now();
+    const archivedMs = archivedAt ? Date.parse(archivedAt) : Number.NaN;
+    // The event time is the archive time when known (the receiver ends the wait there), else the lookup time.
+    const usable = Number.isFinite(archivedMs) && archivedMs <= nowMs && nowMs - archivedMs <= CATCH_UP_MAX_AGE_MS;
+    const at = usable ? new Date(archivedMs).toISOString() : this.nowIso();
+    console.log(`[paseo-attention-push] archive catch-up for an agent in lane ${rec.lane} (seq ${seq})`);
+    this.enqueueEvent({
+      seq,
+      at,
+      lane: rec.lane,
+      kind: "agent.archived",
+      scope: { lane: rec.lane, key: rec.key, dispatch: rec.dispatch, hubExecution: rec.hubExecution },
+      agent: { id: agentId, workspaceId: rec.workspaceId, cwd: rec.cwd },
+      data: { archivedAt: at },
+    });
   }
 
   private async collectSnapshotViaApi(
     paseo: PaseoApi,
     targetLanes: ReadonlySet<string>,
     byLane: Map<string, SnapshotAgentEntry[]>,
+    liveIds: Set<string>,
   ): Promise<"ok" | "api-dead" | "failed"> {
     const candidates: AgentListPage["entries"] = [];
     let cursor: string | undefined;
@@ -778,6 +911,9 @@ export class AttentionPushService {
       redactPatterns: this.settings.redactPatterns,
     };
 
+    for (const { agent } of candidates) {
+      if (!agent.archivedAt) liveIds.add(agent.id);
+    }
     for (const { agent } of candidates) {
       if (this.stopped) return "failed";
       if (agent.archivedAt) continue;
@@ -834,6 +970,7 @@ export class AttentionPushService {
   private async collectSnapshotViaCli(
     targetLanes: ReadonlySet<string>,
     byLane: Map<string, SnapshotAgentEntry[]>,
+    liveIds: Set<string>,
   ): Promise<boolean> {
     let listed;
     try {
@@ -850,6 +987,7 @@ export class AttentionPushService {
       redactPatterns: this.settings.redactPatterns,
     };
 
+    for (const item of listed) liveIds.add(item.id);
     for (const item of listed) {
       if (this.stopped) return false;
       if (item.background && !this.settings.includeBackground) continue;
@@ -915,6 +1053,7 @@ export class AttentionPushService {
       data: input.data,
     };
 
+    this.rememberReported(envelope, input.agent);
     const { droppedExpired, droppedOverflow } = this.store.enqueue(
       envelope,
       this.settings.retry,
@@ -926,6 +1065,52 @@ export class AttentionPushService {
       );
     }
     this.scheduleLaneFlush(input.lane, false);
+  }
+
+  /** Keeps the agents that this event reports with a pending request (the archive catch-up list). */
+  private rememberReported(envelope: AttentionEnvelope, agent: EventAgentRef | undefined): void {
+    const base = {
+      lane: envelope.lane,
+      key: envelope.key ?? null,
+      dispatch: envelope.dispatch ?? null,
+      hubExecution: envelope.hubExecution ?? null,
+      seq: envelope.seq,
+    };
+    if (envelope.kind === "permission.requested" && agent?.id) {
+      this.store.markReported(agent.id, { ...base, workspaceId: agent.workspaceId, cwd: agent.cwd ?? "" });
+      return;
+    }
+    if (envelope.kind !== "snapshot") return;
+    for (const entry of (envelope.data.agents as SnapshotAgentEntry[] | undefined) ?? []) {
+      if (!entry.pending.length) continue;
+      const cached = this.store.getAgent(entry.id);
+      this.store.markReported(entry.id, {
+        ...base,
+        key: entry.key ?? null,
+        dispatch: entry.dispatch ?? null,
+        hubExecution: cached?.hubExecution ?? null,
+        workspaceId: entry.workspaceId,
+        cwd: cached?.cwd ?? "",
+      });
+    }
+  }
+
+  /** A delivered event with a higher seq than an agent's latest report removed its requests on the receiver. */
+  private forgetDeliveredReports(batch: readonly AttentionEnvelope[]): void {
+    for (const envelope of batch) {
+      if (envelope.kind === "agent.archived" && envelope.agent?.id) {
+        this.store.clearReported(envelope.agent.id, envelope.seq);
+      } else if (envelope.kind === "workspace.archived") {
+        const workspaceId = String(envelope.data.workspaceId ?? "");
+        for (const [id, rec] of this.store.reportedAgents()) {
+          if (workspaceId && rec.workspaceId === workspaceId) this.store.clearReported(id, envelope.seq);
+        }
+      } else if (envelope.kind === "snapshot") {
+        for (const entry of (envelope.data.agents as SnapshotAgentEntry[] | undefined) ?? []) {
+          if (!entry.pending.length) this.store.clearReported(entry.id, envelope.seq);
+        }
+      }
+    }
   }
 
   private scheduleAllQueuedLanes(resetBackoff: boolean): void {
@@ -1019,6 +1204,7 @@ export class AttentionPushService {
 
       if (result.ok) {
         const deliveredIds = new Set(batch.map((e) => e.id));
+        this.forgetDeliveredReports(batch);
         this.store.markDelivered(deliveredIds);
         const wasDisconnected = st.disconnected;
         st.attempts = 0;

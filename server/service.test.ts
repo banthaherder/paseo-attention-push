@@ -199,7 +199,7 @@ describe("AttentionPushService ordering (item 2)", () => {
       },
     });
 
-    const service = new AttentionPushService(store, makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }), {
+    const service = new AttentionPushService(store, makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.started": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }), {
       startupDelayMs: 60_000,
       readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
       postBatch: async (input) => {
@@ -246,7 +246,7 @@ describe("AttentionPushService ordering (item 2)", () => {
       },
     });
 
-    const service = new AttentionPushService(store, makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }), {
+    const service = new AttentionPushService(store, makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.started": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }), {
       startupDelayMs: 60_000,
       readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
       postBatch: async (input) => {
@@ -311,6 +311,7 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
           events: {
             "permission.requested": true,
             "permission.resolved": true,
+            "turn.started": true,
             "turn.finished": true,
             "agent.archived": true,
             "workspace.archived": true,
@@ -382,6 +383,7 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
         events: {
           "permission.requested": true,
           "permission.resolved": true,
+          "turn.started": true,
           "turn.finished": true,
           "agent.archived": true,
           "workspace.archived": true,
@@ -468,7 +470,7 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
 
     const service = new AttentionPushService(
       store,
-      makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }),
+      makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.started": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }),
       {
         startupDelayMs: 60_000,
         readToken: async (lane) => ({ token: "tok-test", path: `/tmp/${lane}.token`, insecureMode: false }),
@@ -538,7 +540,7 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
     const seenAttempts: number[] = [];
     const service = new AttentionPushService(
       store,
-      makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }),
+      makeSettingsHandle({ events: { snapshot: false, "permission.requested": true, "permission.resolved": true, "turn.started": true, "turn.finished": true, "agent.archived": true, "workspace.archived": true } }),
       {
         startupDelayMs: 60_000,
         backoffMs: () => 10,
@@ -816,6 +818,7 @@ describe("AttentionPushService delivery, persistence, stop, 413, snapshots, and 
         cwd: "/work/acme",
         status: "running",
         archived: false,
+        archivedAt: null,
         pendingPermissions: [{ id: "req-cli", name: acpCmd, kind: "shell", input: null }],
       }),
       postBatch: async (input) => {

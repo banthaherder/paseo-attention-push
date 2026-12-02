@@ -1,6 +1,6 @@
 # Paseo Attention Push
 
-Paseo Attention Push sends agent attention events from a Paseo daemon to an HTTP endpoint. It sends permission prompts, permission resolutions, turn results, archives, and periodic snapshots.
+Paseo Attention Push sends agent attention events from a Paseo daemon to an HTTP endpoint. It sends permission prompts, permission resolutions, turn starts, turn results, archives, and periodic snapshots.
 
 ## What it does
 
@@ -13,6 +13,8 @@ Paseo Attention Push sends agent attention events from a Paseo daemon to an HTTP
 - Requires `https://` for non-loopback endpoints unless `allowInsecureHttp` is `true`.
 - Rejects HTTP redirects so lane bearer tokens go only to the configured endpoint.
 - Retries failed deliveries with jitter from 15 seconds to 15 minutes.
+- Sends `turn.started` when a turn starts. The event tells what sent the message that started the turn: a Hub run, a person, another agent, or `unknown`. For a Hub run, it also carries the Dispatch line of that message. It never sends the message text.
+- Keeps a list of the agents that it reported with a pending permission request. At each snapshot, it looks up each listed agent that is not live. If that agent is archived or gone, the plugin sends the `agent.archived` event that the endpoint did not get. For example, a daemon crash or a disabled plugin can lose that event.
 - Sends a snapshot at start, on a schedule, and after reconnect.
 - Makes no periodic snapshot for a lane that is offline and holds an unsent snapshot. The queue drops a snapshot only for age or queue size.
 
@@ -78,7 +80,7 @@ No runtime packages need installation. Paseo provides `@getpaseo/plugin` and `zo
 | `agentCwd` | `full` | Sets the agent folder in each event: `full` (the full path), `relative` (the path inside the matched route, for example `.worktrees/ACME-42/api`), or `none` (no folder). |
 | `correlation.ticket` | `^Ticket: (\S+)$` | Multiline regex with capture group 1 for `key`. |
 | `correlation.dispatch` | `^Dispatch: (\S+)$` | Multiline regex with capture group 1 for `dispatch`. |
-| `events` | all `true` | Enables or disables each of the 6 event kinds. |
+| `events` | all `true` | Enables or disables each of the 7 event kinds. |
 | `summaryMaxChars` | `160` | Maximum summary length in characters (20 to 1000). |
 | `redactPatterns` | `[]` | Extra regexes replaced with `[REDACTED]`. |
 | `retry.maxAgeHours` | `72` | Drops queued events older than this age in hours. |
@@ -119,8 +121,9 @@ Supported event kinds:
 
 - `permission.requested`: `{ requestId, kind, tool, summary }`
 - `permission.resolved`: `{ requestId, behavior }`
+- `turn.started`: `{ turnId, startedBy, dispatch? }`. `startedBy` is `hub`, `user`, `agent`, or `unknown`. `dispatch` is the Dispatch line of the message that started the turn, only for a Hub run.
 - `turn.finished`: `{ turnId, outcome, status?, needsYou? }`
-- `agent.archived`: `{ archivedAt }`
+- `agent.archived`: `{ archivedAt }`. An archive that the plugin finds late (see above) uses the archive time as `at` when it knows that time and it is less than 48 hours old.
 - `workspace.archived`: `{ workspaceId, archivedAt }`
 - `snapshot`: `{ agents: [{ id, workspaceId?, key?, dispatch?, status, pending, pendingDetails? }] }`
 

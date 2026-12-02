@@ -42,8 +42,8 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true as const, queued };
   });
 
-  server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
-    await (await svc(paseo)).onTurnBefore(agent, paseo);
+  server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+    await (await svc(paseo)).onTurnBefore(agent, turnId, paseo);
   });
 
   server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {

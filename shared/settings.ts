@@ -8,6 +8,7 @@ export const LANE_PATTERN = /^[a-z][a-z0-9-]{0,30}$/;
 export const EVENT_KINDS = [
   "permission.requested",
   "permission.resolved",
+  "turn.started",
   "turn.finished",
   "agent.archived",
   "workspace.archived",
@@ -15,6 +16,10 @@ export const EVENT_KINDS = [
 ] as const;
 
 export type AttentionEventKind = (typeof EVENT_KINDS)[number];
+
+/** What sent the message that started a turn (`turn.started`): a Hub run, a person, another agent, or not known. */
+export const TURN_STARTERS = ["hub", "user", "agent", "unknown"] as const;
+export type TurnStarter = (typeof TURN_STARTERS)[number];
 
 /** How much of an agent's folder each event carries: the full path, the path inside its route, or nothing. */
 export const AGENT_CWD_MODES = ["full", "relative", "none"] as const;
@@ -85,6 +90,7 @@ export type CorrelationSettings = z.output<typeof CorrelationSchema>;
 export const EventsSettingsSchema = z.object({
   "permission.requested": z.boolean().default(true),
   "permission.resolved": z.boolean().default(true),
+  "turn.started": z.boolean().default(true),
   "turn.finished": z.boolean().default(true),
   "agent.archived": z.boolean().default(true),
   "workspace.archived": z.boolean().default(true),
@@ -108,6 +114,7 @@ export const DEFAULT_CORRELATION: CorrelationSettings = {
 export const DEFAULT_EVENTS: EventsSettings = {
   "permission.requested": true,
   "permission.resolved": true,
+  "turn.started": true,
   "turn.finished": true,
   "agent.archived": true,
   "workspace.archived": true,

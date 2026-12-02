@@ -32,6 +32,7 @@ const AGENT_CWD_LABELS: Record<AgentCwdMode, string> = {
 const EVENT_LABELS: Record<AttentionEventKind, string> = {
   "permission.requested": "Permission requested",
   "permission.resolved": "Permission resolved",
+  "turn.started": "Turn started",
   "turn.finished": "Turn finished",
   "agent.archived": "Agent archived",
   "workspace.archived": "Workspace archived",

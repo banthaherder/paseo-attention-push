@@ -27,6 +27,7 @@ export interface CliAgentInspect {
   cwd: string;
   status: string;
   archived: boolean;
+  archivedAt: string | null;
   pendingPermissions: CliPendingPermission[];
 }
 
@@ -95,6 +96,7 @@ export function parseAgentInspectJson(
   const rawCwd = strField(parsed, "Cwd", "cwd");
   const status = sanitizeAgentStatus(strField(parsed, "Status", "status"));
   const archived = Boolean(parsed.Archived ?? parsed.archived ?? parsed.ArchivedAt ?? parsed.archivedAt);
+  const archivedAt = strField(parsed, "ArchivedAt", "archivedAt") || null;
   const rawPending = (parsed.PendingPermissions ?? parsed.pendingPermissions) as unknown;
   const pendingPermissions: CliPendingPermission[] = [];
   if (Array.isArray(rawPending)) {
@@ -126,8 +128,28 @@ export function parseAgentInspectJson(
     cwd: rawCwd ? expandHome(rawCwd) : "",
     status,
     archived,
+    archivedAt,
     pendingPermissions,
   };
+}
+
+/**
+ * True when `paseo agent inspect` failed because the agent does not exist: the CLI exits non-zero and prints
+ * `{"error": {"code": "AGENT_NOT_FOUND", ...}}`. Any other failure (a timeout, no daemon) is not proof that it is gone.
+ */
+export function isAgentNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failed = error as { stdout?: unknown; stderr?: unknown };
+  for (const stream of [failed.stdout, failed.stderr]) {
+    if (typeof stream !== "string" || !stream.trim()) continue;
+    try {
+      const parsed = JSON.parse(stream) as { error?: { code?: unknown } } | null;
+      if (parsed?.error?.code === "AGENT_NOT_FOUND") return true;
+    } catch {
+      // not JSON: not the CLI's error object
+    }
+  }
+  return false;
 }
 
 export async function inspectAgentViaCli(

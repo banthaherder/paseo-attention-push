@@ -16,15 +16,34 @@ export interface CachedAgentRecord {
   updatedAt: string;
 }
 
+/**
+ * An agent that this install reported with a pending permission request. The receiver keeps such a request until an
+ * event of this install removes it, so the plugin keeps the agent here until a delivered event removes them all:
+ * `agent.archived`, `workspace.archived` of its workspace, or a snapshot that lists it with no request. If the agent
+ * is archived or gone and that event was lost, a snapshot sends it late (the archive catch-up).
+ */
+export interface ReportedAgentRecord {
+  lane: string;
+  workspaceId: string | null;
+  cwd: string;
+  key: string | null;
+  dispatch: string | null;
+  hubExecution: string | null;
+  /** The seq of the latest event that reported a pending request: only a delivered event with a higher seq clears it. */
+  seq: number;
+}
+
 export interface StoredState {
   version: 1;
   install: string;
   seq: number;
   queue: AttentionEnvelope[];
   agents: Record<string, CachedAgentRecord>;
+  reported: Record<string, ReportedAgentRecord>;
 }
 
 const MAX_CACHED_AGENTS = 500;
+const MAX_REPORTED_AGENTS = 1000;
 
 export function paseoHome(): string {
   return process.env.PASEO_HOME || join(homedir(), ".paseo");
@@ -85,6 +104,7 @@ function emptyState(): StoredState {
     seq: 0,
     queue: [],
     agents: {},
+    reported: {},
   };
 }
 
@@ -143,12 +163,17 @@ export class Store {
         parsed.agents && typeof parsed.agents === "object" && !Array.isArray(parsed.agents)
           ? (parsed.agents as Record<string, CachedAgentRecord>)
           : {};
+      const validReported =
+        parsed.reported && typeof parsed.reported === "object" && !Array.isArray(parsed.reported)
+          ? (parsed.reported as Record<string, ReportedAgentRecord>)
+          : {};
       state = {
         version: 1,
         install: validInstall,
         seq: validSeq,
         queue: validQueue,
         agents: validAgents,
+        reported: validReported,
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -243,6 +268,35 @@ export class Store {
       this.mutationGen += 1;
       this.saveBackground();
     }
+  }
+
+  /** Remembers that an event with this seq reported a pending request of the agent (see ReportedAgentRecord). */
+  markReported(agentId: string, record: ReportedAgentRecord): void {
+    if (this.closed) return;
+    const previous = this.state.reported[agentId];
+    this.state.reported[agentId] = { ...record, seq: Math.max(record.seq, previous?.seq ?? -1) };
+    const entries = Object.entries(this.state.reported);
+    if (entries.length > MAX_REPORTED_AGENTS) {
+      entries.sort((a, b) => a[1].seq - b[1].seq);
+      this.state.reported = Object.fromEntries(entries.slice(entries.length - MAX_REPORTED_AGENTS));
+    }
+    this.mutationGen += 1;
+    this.saveBackground();
+  }
+
+  /** Forgets the agent when a delivered event with a higher seq than its latest report removed its requests. */
+  clearReported(agentId: string, deliveredSeq: number): void {
+    if (this.closed) return;
+    const record = this.state.reported[agentId];
+    if (record && deliveredSeq > record.seq) {
+      delete this.state.reported[agentId];
+      this.mutationGen += 1;
+      this.saveBackground();
+    }
+  }
+
+  reportedAgents(): Array<[string, ReportedAgentRecord]> {
+    return Object.entries(this.state.reported);
   }
 
   agentsInWorkspace(workspaceId: string): Array<[string, CachedAgentRecord]> {

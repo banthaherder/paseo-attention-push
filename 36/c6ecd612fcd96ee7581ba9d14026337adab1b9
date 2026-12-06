@@ -1,0 +1,19 @@
+server/core.test.ts
+  s_c550b3eeca1682::t_acaf7a490be00f 25-27,33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "36c6ecd612fcd96ee7581ba9d14026337adab1b9",
+  "prompts": {},
+  "sessions": {
+    "s_c550b3eeca1682": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "59065087-da80-4a1d-8669-02fc21dac3ea",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "banthaherder <25264303+banthaherder@users.noreply.github.com>"
+    }
+  }
+}

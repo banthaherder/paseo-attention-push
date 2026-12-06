@@ -22,12 +22,15 @@ import { redactText, summarizePermission } from "./redaction.ts";
 import { configuredLanes, matchRoute, outboundCwd } from "./routes.ts";
 import { readLaneToken, Store, tokenFilePath } from "./store.ts";
 
+// Relative to now: Store.enqueue prunes envelopes older than retry.maxAgeHours.
+const ENVELOPE_BASE_MS = Date.now() - 3_600_000;
+
 function makeEnvelope(seq: number, overrides: Partial<AttentionEnvelope> = {}): AttentionEnvelope {
   return {
     v: 1,
     id: `ev-${seq}`,
     seq,
-    at: new Date(Date.UTC(2026, 11, 1, 8, 0, seq % 60)).toISOString(),
+    at: new Date(ENVELOPE_BASE_MS + (seq % 60) * 1000).toISOString(),
     install: "inst-test1234",
     lane: "acme",
     kind: "permission.requested",
